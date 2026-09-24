@@ -12491,6 +12491,21 @@ test_162() {
 }
 run_test 162 "replace nids with -o noclient"
 
+test_163() {
+	local submount=$MOUNT/$tdir
+
+	setup
+
+	mount_client $submount || error "mount_client $submount failed"
+	stack_trap "umount_client $submount" EXIT
+
+	local mntdirs=$($LFS df $MOUNT $submount |
+		awk '/filesystem_summary:/ { print $NF }' | paste -sd, -)
+	[ "$mntdirs" = "$MOUNT,$submount" ] ||
+		error "$LFS df reports '$mntdirs'"
+}
+run_test 163 "lfs df reports the nested mount point"
+
 cleanup_200() {
 	local modopts=$1
 	stopall
