@@ -137,10 +137,13 @@ static int get_root_path_fast(int want, char *fsname, int *outfd, char *path,
 		   strlen(fsname) == fsnamelen &&
 		   (strncmp(root_cached.fsname, fsname, fsnamelen) == 0)) {
 		rc = 0;
-	/* Otherwise find the longest matching path */
-	} else if (path && strlen(path) >= mntlen &&
-		   (strncmp(root_cached.mnt_dir, path, mntlen) == 0) &&
-		   (strlen(path) == mntlen || path[mntlen] == '/')) {
+	/*
+	 * Otherwise an exact match only: a subdirectory of the cached mount
+	 * point may be covered by a deeper mount point not in the cache, so
+	 * leave it to get_root_path_slow().
+	 */
+	} else if (path && strlen(path) == mntlen &&
+		   (strncmp(root_cached.mnt_dir, path, mntlen) == 0)) {
 		rc = 0;
 	}
 
@@ -209,6 +212,16 @@ static int get_root_path_slow(int want, char *fsname, int *outfd, char *path,
 	dev_t devmnt = 0;
 	int rc2;
 	int rc = -ENODEV;
+	/*
+	 * A filesystem can be mounted below another one and PROC_MOUNTS lists
+	 * the parent first, so remember the deepest mount point matching @path
+	 * (the entry is copied since @buf is overwritten by the next entry).
+	 */
+	struct mntent best_mnt;
+	char best_buf[PATH_MAX];
+	char *best_ptr = NULL;
+	int best_mntlen = -1, best_fsnamelen = 0;
+	dev_t best_devmnt = 0;
 
 	/* get the mount point */
 	fp = setmntent(PROC_MOUNTS, "r");
@@ -218,6 +231,7 @@ static int get_root_path_slow(int want, char *fsname, int *outfd, char *path,
 			    "cannot retrieve filesystem mount point");
 		return rc;
 	}
+
 	while (getmntent_r(fp, &mnt, buf, sizeof(buf))) {
 		if (!llapi_is_lustre_mnt(&mnt))
 			continue;
@@ -268,14 +282,30 @@ static int get_root_path_slow(int want, char *fsname, int *outfd, char *path,
 			break;
 		}
 
-		/*
-		 * Otherwise find the longest matching path beginning of path
-		 * and mnt_dir already verified to be the same.
-		 */
-		if (path && (strlen(path) == mntlen || path[mntlen] == '/')) {
-			rc = 0;
-			break;
+		/* Otherwise remember the deepest mount point matching @path */
+		if (path && strlen(path) >= mntlen && mntlen > best_mntlen &&
+		    (strlen(path) == mntlen || path[mntlen] == '/')) {
+			memcpy(best_buf, buf, sizeof(buf));
+			best_mnt = mnt;
+			best_mnt.mnt_fsname = best_buf + (mnt.mnt_fsname - buf);
+			best_mnt.mnt_dir = best_buf + (mnt.mnt_dir - buf);
+			best_mnt.mnt_type = best_buf + (mnt.mnt_type - buf);
+			best_mnt.mnt_opts = best_buf + (mnt.mnt_opts - buf);
+			best_ptr = best_buf + (ptr - buf);
+			best_mntlen = mntlen;
+			best_fsnamelen = fsnamelen;
+			best_devmnt = devmnt;
 		}
+	}
+
+	/* No other match: use the deepest mount point matching @path */
+	if (rc && best_ptr) {
+		mnt = best_mnt;
+		ptr = best_ptr;
+		mntlen = best_mntlen;
+		fsnamelen = best_fsnamelen;
+		devmnt = best_devmnt;
+		rc = 0;
 	}
 
 	if (rc)
@@ -286,9 +316,16 @@ static int get_root_path_slow(int want, char *fsname, int *outfd, char *path,
 		/* Cache the mount point information */
 		pthread_rwlock_wrlock(&root_cached_lock);
 
-		/* If the entry matches the saved one -> no update needed */
-		if (strcmp(root_cached.mnt_dir, mnt.mnt_dir) == 0)
+		/*
+		 * If the entry matches the saved one, only the fd may be
+		 * missing: open it into the cache like get_root_path_fast()
+		 * does, since callers never close the fd returned here.
+		 */
+		if (strcmp(root_cached.mnt_dir, mnt.mnt_dir) == 0) {
+			if ((want & WANT_FD) && outfd && root_cached.fd <= 0)
+				rc = get_root_fd(mnt.mnt_dir, &root_cached.fd);
 			goto unlock_root_cached;
+		}
 
 		if (root_cached.fd > 0) {
 			close(root_cached.fd);
