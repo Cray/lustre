@@ -4551,6 +4551,10 @@ test_49a()
 	local start=$SECONDS
 
 	echo "setquota for users and groups"
+	# fail_loc below corrupts on-disk state; reformat even on abort.
+	# Registered LIFO: fail_loc clears first, then formatall.
+	stack_trap "formatall; setupall"
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0"
 	#define OBD_FAIL_QUOTA_NOSYNC		0xA09
 	do_facet mds1 $LCTL set_param fail_loc=0xa09
 	for ((i = 1; i <= total_file_cnt; i++)); do
@@ -4586,9 +4590,6 @@ test_49a()
 		$LFS setquota -g $i --delete $MOUNT
 	done
 	do_facet mds1 $LCTL set_param fail_loc=0
-
-	formatall
-	setupall
 }
 run_test 49a "lfs quota -a prints the quota usage for all quota IDs"
 
@@ -6670,6 +6671,10 @@ test_84()
 	(( ${grant2} > 0 )) || error "grant is not increased after dd"
 
 #define OBD_FAIL_QUOTA_GRANT 0xA08
+	# fail_loc below plants an insane grant; reset even on abort.
+	# Registered LIFO: fail_loc clears first, then setquota -r.
+	stack_trap "$LFS setquota -g $TSTUSR -r $DIR || true"
+	stack_trap "lustre_fail mds_ost 0"
 	lustre_fail mds 0xa08
 	lustre_fail ost 0xa08
 	sleep 1

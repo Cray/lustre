@@ -6082,7 +6082,6 @@ setupall() {
 	# timeout because ost is not ready yet. wait some time to its fully
 	# recovery. initial obd_connect timeout is 5s; in GSS case it's
 	# preceeded by a context negotiation rpc with $TIMEOUT.
-	# FIXME better by monitoring import status.
 	if $GSS; then
 		if $GSS_SK; then
 			set_rule $FSNAME any cli2mdt $SK_FLAVOR
@@ -6103,7 +6102,10 @@ setupall() {
 		fi
 		sleep $((TIMEOUT + 5))
 	else
-		sleep 5
+		# targets mounted with stale exports replay a full recovery
+		# window, which outlasts any fixed sleep here
+		wait_clients_import_ready "${CLIENTS:-$HOSTNAME}" \
+			"$(get_facets MDS OST)" 0 || sleep 5
 	fi
 }
 
@@ -9362,6 +9364,7 @@ wait_clients_import_state () {
 	local facet="$2"
 	local expected="$3"
 	local maxtime=${4:-$(max_recovery_time)}
+	local error_on_failure=${5:-1}
 	local facets="$facet"
 
 	if [ "$FAILURE_MODE" = HARD ]; then
@@ -9387,13 +9390,14 @@ wait_clients_import_state () {
 
 	if ! do_rpc_nodes "$list" wait_import_state_mount "$expected" $params $maxtime 0;
 	then
-		error "import is not in ${expected} state"
+		(( error_on_failure == 0 )) ||
+			error "import is not in ${expected} state"
 		return 1
 	fi
 }
 
 wait_clients_import_ready() {
-	wait_clients_import_state "$1" "$2" "\(FULL\|IDLE\)"
+	wait_clients_import_state "$1" "$2" "\(FULL\|IDLE\)" "" "${3:-1}"
 }
 
 import_param() {
