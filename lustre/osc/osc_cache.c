@@ -3554,6 +3554,8 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 		}
 
 		if (discard) {
+			CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_DISCARD_PAUSE,
+					 cfs_fail_val);
 			if (cl_page_own(env, io, page) == 0) {
 				cl_page_discard(env, io, page);
 				cl_page_disown(env, io, page);

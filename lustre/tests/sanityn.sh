@@ -7303,6 +7303,58 @@ test_120() {
 }
 run_test 120 "write vs truncate does not deadlock under group lock"
 
+test_117() {
+	local file=$DIR/$tfile
+	local client=${CLIENT1:-$HOSTNAME}
+	local rpcs=$($LCTL get_param -n osc.*OST0000*.max_rpcs_in_flight |
+		head -n1)
+
+	[ "$(facet_fstype ost1)" = "ldiskfs" ] || skip "ldiskfs only"
+
+	stack_trap "wait_osc_import_ready client ost1" EXIT
+
+	# few RPC slots, the server-locked writes below take them all
+	$LCTL set_param osc.*OST0000*.max_rpcs_in_flight=1
+	stack_trap "$LCTL set_param osc.*OST0000*.max_rpcs_in_flight=$rpcs" \
+		EXIT
+
+	$LFS setstripe -c1 -i0 $file || error "setstripe failed"
+	dd if=/dev/zero of=$file bs=1M count=128 || error "create failed"
+	cancel_lru_locks osc
+
+	# cache pages under a PR [0-EOF] lock, the write below only
+	# invalidates the first 16M of them
+	dd if=$file of=/dev/null bs=1M count=24 || error "initial read failed"
+
+	# pause the blocking AST page scan after it has cached "no lock
+	# covers the pages to the right"
+	#define OBD_FAIL_OSC_DISCARD_PAUSE	0x41b
+	$LCTL set_param fail_loc=0x8000041b fail_val=5
+
+	# a server-locked write conflicts with our own PR lock, the OST asks
+	# for the lock to be canceled. The write is split into parallel RPCs
+	# and they hold all RPC slots (one more than max_rpcs_in_flight is
+	# allowed)
+	dd if=/dev/zero of=$file bs=16M count=1 conv=notrunc oflag=direct \
+		2>/dev/null &
+	sleep 1
+
+	# a new PR lock is granted beyond the write range, the page read under
+	# it stays locked until the read RPC completes, but the RPC cannot be
+	# sent while the write holds all slots
+	dd if=$file of=/dev/null bs=1M skip=100 count=1 2>/dev/null &
+
+	wait
+	$LCTL set_param fail_loc=0 fail_val=0
+
+	# BL AST must not wait for a page covered by another granted lock,
+	# otherwise it deadlocks with the reader and the client is evicted
+	client_evicted $client ost1 &&
+		error "$client was evicted: BL AST discard waits for a page"
+	return 0
+}
+run_test 117 "BL AST page discard must not wait on pages covered by a new lock"
+
 test_121() {
 	rm -f $DIR/$tfile
 	$LFS setstripe -E 64K -E 128K -E -1 $DIR/$tfile ||
