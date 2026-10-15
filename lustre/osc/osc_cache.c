@@ -3554,9 +3554,33 @@ static bool check_and_discard_cb(const struct lu_env *env, struct cl_io *io,
 		}
 
 		if (discard) {
+			int rc;
+
 			CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_DISCARD_PAUSE,
 					 cfs_fail_val);
-			if (cl_page_own(env, io, page) == 0) {
+			rc = cl_page_own_try(env, io, page);
+			if (rc == -EAGAIN) {
+				struct ldlm_lock *lock;
+
+				/* The cached negative lookup can be stale: a
+				 * lock granted after it covers this page and
+				 * its owner may wait for this lock to be
+				 * canceled, so waiting for the page can
+				 * deadlock. Check again before waiting.
+				 */
+				lock = osc_dlmlock_at_pgoff(env, osc, index,
+							OSC_DAP_FL_TEST_LOCK |
+							OSC_DAP_FL_AST);
+				if (lock != NULL) {
+					ldlm_lock_put(lock);
+					info->oti_ng_index = 0;
+					info->oti_fn_index = index + 1;
+					info->oti_next_index = index + 1;
+					continue;
+				}
+				rc = cl_page_own(env, io, page);
+			}
+			if (rc == 0) {
 				cl_page_discard(env, io, page);
 				cl_page_disown(env, io, page);
 			} else {
