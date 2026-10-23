@@ -443,6 +443,11 @@ ll_direct_IO_impl(struct kiocb *iocb, struct iov_iter *iter, int rw)
 	if (rw == READ && file_offset >= i_size_read(inode))
 		RETURN(0);
 
+	/* fall back to buffered write to restart as locked DIO */
+	if (rw == WRITE && !io->ci_dio_lock &&
+	    CFS_FAIL_PRECHECK(OBD_FAIL_OSC_DIO_QUEUE_PAUSE))
+		RETURN(0);
+
 	/* if one part of an I/O is unaligned, just handle all of it that way -
 	 * otherwise we create significant complexities with managing the iovec
 	 * in different ways, etc, all for very marginal benefits

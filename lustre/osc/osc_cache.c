@@ -2829,6 +2829,9 @@ int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
 	if (wait_sync)
 		osc_extent_get(ext);
 
+	if (ext->oe_write && ext->oe_dio && !ext->oe_srvlock && ext->oe_dlmlock)
+		CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_DIO_QUEUE_PAUSE, cfs_fail_val);
+
 	osc_object_lock(obj);
 	/* Reuse the initial refcount for RPC, don't drop it */
 	osc_extent_state_set(ext, OES_LOCK_DONE);

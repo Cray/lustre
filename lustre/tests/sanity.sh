@@ -31903,6 +31903,80 @@ test_398v() { # LU-19536
 }
 run_test 398v "regular DIO respects max_dirty_mb dirty page limit"
 
+# Lockless DIO read RPCs take all RPC slots and wait on the OST, then a
+# locked DIO write gets a PW lock and queues its pages. The reads resume
+# and wait for a lock conflicting with this PW lock. The DIO write must
+# still be sent, otherwise the lock cannot be cancelled and the client is
+# evicted by ost1.
+test_398wx_common() {
+	local wpause=$1
+	local file=$DIR/$tfile
+	local params=$TMP/$TESTSUITE-$TESTNAME.params
+	local osc
+	local wpid
+	local rpid
+	local wrc
+	local rrc
+
+	[[ $PARALLEL != "yes" ]] || skip "skip parallel run"
+
+	osc="osc.$FSNAME-OST0000-osc-$($LFS getname -i $DIR)" ||
+		error "cannot find client mount instance"
+
+	$LFS setstripe -i 0 -c 1 $file || error "setstripe $file failed"
+	stack_trap "rm -f $file"
+	dd if=/dev/zero of=$file bs=1M count=8 oflag=direct ||
+		error "dd prepare $file failed"
+
+	: > $params || error "cannot create $params"
+	stack_trap "cleanup_398v $params"
+	save_lustre_params client "$osc.max_pages_per_rpc" >> $params
+	save_lustre_params client "$osc.max_rpcs_in_flight" >> $params
+	$LCTL set_param $osc.max_pages_per_rpc=1M $osc.max_rpcs_in_flight=1 ||
+		error "cannot set OSC RPC parameters"
+	cancel_lru_locks osc
+
+	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0"
+	stack_trap "$LCTL set_param fail_loc=0 fail_val=0"
+	#define OBD_FAIL_OST_BRW_PAUSE_BULK	0x214
+	do_facet ost1 $LCTL set_param fail_loc=0x214 fail_val=4
+	# 2 lockless DIO read RPCs (max_rpcs_in_flight + 1) pause on the OST
+	# before taking a PR lock
+	dd if=$file of=/dev/null bs=2M count=1 iflag=direct &
+	rpid=$!
+	sleep 1
+	do_facet ost1 $LCTL set_param fail_loc=0 fail_val=0
+
+	#define OBD_FAIL_OSC_DIO_QUEUE_PAUSE	0x41c
+	$LCTL set_param fail_loc=0x8000041c fail_val=$wpause
+	# DIO write falls back to buffered and restarts as locked DIO with
+	# a PW lock, then pauses for $wpause seconds before queueing pages
+	dd if=/dev/zero of=$file bs=1M count=1 seek=8 oflag=direct \
+		conv=notrunc &
+	wpid=$!
+
+	wait $wpid
+	wrc=$?
+	wait $rpid
+	rrc=$?
+
+	client_evicted $HOSTNAME ost1 && error "client was evicted by ost1"
+	(( wrc == 0 )) || error "DIO write failed: rc = $wrc"
+	(( rrc == 0 )) || error "DIO read failed: rc = $rrc"
+	(( $(stat -c %s $file) == 9 * 1048576 )) ||
+		error "wrong file size $(stat -c %s $file)"
+}
+
+test_398w() {
+	test_398wx_common 0
+}
+run_test 398w "locked DIO write is made high prio by blocking AST"
+
+test_398x() {
+	test_398wx_common 6
+}
+run_test 398x "locked DIO write queued under blocking AST is high prio"
+
 test_fake_rw() {
 	local read_write=$1
 	if [ "$read_write" = "write" ]; then
