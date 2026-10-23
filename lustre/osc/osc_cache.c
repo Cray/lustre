@@ -1709,6 +1709,11 @@ out:
 	RETURN(rc);
 }
 
+static inline bool osc_extent_is_locked_dio(const struct osc_extent *ext)
+{
+	return ext->oe_dio && !ext->oe_srvlock && ext->oe_dlmlock != NULL;
+}
+
 static int osc_max_rpc_in_flight(struct client_obd *cli, struct osc_object *osc)
 {
 	int hprpc = !!list_empty(&osc->oo_hp_exts);
@@ -2709,6 +2714,7 @@ int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
 	pgoff_t start = CL_PAGE_EOF;
 	bool wait_sync = false;
 	bool can_merge = true;
+	bool hp = false;
 	enum cl_req_type crt;
 	pgoff_t end = 0;
 	int i;
@@ -2829,17 +2835,25 @@ int osc_queue_dio_pages(const struct lu_env *env, struct cl_io *io,
 	if (wait_sync)
 		osc_extent_get(ext);
 
-	if (ext->oe_write && ext->oe_dio && !ext->oe_srvlock && ext->oe_dlmlock)
+	if (ext->oe_write && osc_extent_is_locked_dio(ext))
 		CFS_FAIL_TIMEOUT(OBD_FAIL_OSC_DIO_QUEUE_PAUSE, cfs_fail_val);
 
 	osc_object_lock(obj);
 	/* Reuse the initial refcount for RPC, don't drop it */
 	osc_extent_state_set(ext, OES_LOCK_DONE);
+	if (osc_extent_is_locked_dio(ext)) {
+		hp = ldlm_is_cbpending(ext->oe_dlmlock);
+		if (hp)
+			OSC_EXTENT_DUMP(D_CACHE, ext, "HP DIO extent\n");
+	}
 	if (ext->oe_write) { /* write */
-		list_add_tail(&ext->oe_link, &obj->oo_urgent_exts);
+		ext->oe_hp = hp;
+		list_add_tail(&ext->oe_link, hp ? &obj->oo_hp_exts :
+						  &obj->oo_urgent_exts);
 		osc_update_pending(obj, OBD_BRW_WRITE, page_count);
 	} else {
-		list_add_tail(&ext->oe_link, &obj->oo_reading_exts);
+		list_add_tail(&ext->oe_link, hp ? &obj->oo_hp_read_exts :
+						  &obj->oo_reading_exts);
 		osc_update_pending(obj, OBD_BRW_READ, page_count);
 	}
 	osc_object_unlock(obj);
@@ -3699,7 +3713,8 @@ int osc_ldlm_hp_handle(const struct lu_env *env, struct osc_object *obj,
 		EASSERT(ext->oe_state == OES_LOCK_DONE, ext);
 		if (ext->oe_end < start || ext->oe_start > end)
 			continue;
-		if (ext->oe_dio || ext->oe_srvlock)
+		if (ext->oe_srvlock ||
+		    (ext->oe_dio && !osc_extent_is_locked_dio(ext)))
 			continue;
 
 		list_move_tail(&ext->oe_link, &obj->oo_hp_read_exts);
@@ -3709,6 +3724,19 @@ int osc_ldlm_hp_handle(const struct lu_env *env, struct osc_object *obj,
 
 	if (read_check_only)
 		GOTO(out_unlock, unplug);
+
+	list_for_each_entry_safe(ext, next, &obj->oo_urgent_exts, oe_link) {
+		if (!osc_extent_is_locked_dio(ext) || ext->oe_hp)
+			continue;
+		if (ext->oe_end < start || ext->oe_start > end)
+			continue;
+
+		EASSERT(ext->oe_state == OES_LOCK_DONE, ext);
+		ext->oe_hp = 1;
+		list_move_tail(&ext->oe_link, &obj->oo_hp_exts);
+		OSC_EXTENT_DUMP(D_CACHE, ext, "HP DIO write this extent\n");
+		unplug = true;
+	}
 
 	/* Check buffered write extents. */
 	ext = osc_extent_search(obj, start);
