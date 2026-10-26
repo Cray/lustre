@@ -1557,8 +1557,9 @@ static inline bool lfsck_should_stop(struct lfsck_instance *lfsck)
 	int rc = 0;							\
 									\
 	if (CFS_FAIL_CHECK(id)) {					\
-		wait_var_event_timeout(lfsck, lfsck_should_stop(lfsck),	\
-			cfs_time_seconds(timeout));			\
+		wait_var_event_idle_timeout(lfsck,			\
+					    lfsck_should_stop(lfsck),	\
+					    cfs_time_seconds(timeout));	\
 		if (lfsck_should_stop(lfsck))				\
 			rc = 1;						\
 	}								\

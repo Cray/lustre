@@ -92,6 +92,21 @@ do {									\
 	___wait_var_event(var, condition, TASK_IDLE, 0, 0, schedule());	\
 } while (0)
 
+/* like wait_var_event_timeout(), but TASK_IDLE: no hung task warning
+ * for kthreads
+ */
+#define wait_var_event_idle_timeout(var, condition, timeout)		\
+({									\
+	long __ret = timeout;						\
+	might_sleep();							\
+	if (!___wait_cond_timeout(condition))				\
+		__ret = ___wait_var_event(var,				\
+					  ___wait_cond_timeout(condition),\
+					  TASK_IDLE, 0, timeout,	\
+					  __ret = schedule_timeout(__ret));\
+	__ret;								\
+})
+
 #define wait_var_event_warning(var, condition, format, ...)		\
 do {									\
 	int counter = 4;						\

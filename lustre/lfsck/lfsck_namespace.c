@@ -4702,8 +4702,8 @@ static int lfsck_namespace_exec_dir(const struct lu_env *env,
 	struct lfsck_namespace_req *lnr;
 	struct lfsck_bookmark *bk = &lfsck->li_bookmark_ram;
 
-	wait_var_event(lfsck, lad->lad_prefetched < bk->lb_async_windows ||
-			lfsck_should_stop(lfsck) || !lad->lad_task);
+	wait_var_event_idle(lfsck, lad->lad_prefetched < bk->lb_async_windows ||
+			    lfsck_should_stop(lfsck) || !lad->lad_task);
 
 	if (unlikely(lfsck_should_stop(lfsck) || !lad->lad_task))
 		return 0;

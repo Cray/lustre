@@ -622,8 +622,9 @@ static int lfsck_double_scan(const struct lu_env *env,
 			rc1 = rc;
 	}
 
-	wait_var_event(lfsck, atomic_read(&lfsck->li_double_scan_count) == 0 ||
-			lfsck_should_stop(lfsck));
+	wait_var_event_idle(lfsck,
+			    atomic_read(&lfsck->li_double_scan_count) == 0 ||
+			    lfsck_should_stop(lfsck));
 
 	if (lfsck->li_status != LS_PAUSED &&
 	    lfsck->li_status != LS_CO_PAUSED) {
@@ -985,7 +986,8 @@ int lfsck_master_engine(void *args)
 	 */
 	allow_signal(SIGINT);
 
-	wait_var_event(lfsck, lfsck->li_start_unplug || kthread_should_stop());
+	wait_var_event_idle(lfsck,
+			    lfsck->li_start_unplug || kthread_should_stop());
 	if (kthread_should_stop())
 		GOTO(fini_args, rc = 0);
 
@@ -1074,7 +1076,7 @@ fini_oit:
 fini_args:
 	lfsck_thread_args_fini(lta);
 	if (xchg(&lfsck->li_task, NULL) == NULL)
-		wait_var_event(lfsck, kthread_should_stop());
+		wait_var_event_idle(lfsck, kthread_should_stop());
 	wake_up_var(lfsck);
 	RETURN(rc);
 }
@@ -1586,10 +1588,11 @@ int lfsck_assistant_engine(void *args)
 				GOTO(cleanup, rc);
 		}
 
-		wait_var_event(lfsck, !lfsck_assistant_req_empty(lad) ||
-				lfsck_should_stop(lfsck) ||
-				test_bit(LAD_TO_POST, &lad->lad_flags) ||
-				test_bit(LAD_TO_DOUBLE_SCAN, &lad->lad_flags));
+		wait_var_event_idle(lfsck, !lfsck_assistant_req_empty(lad) ||
+				    lfsck_should_stop(lfsck) ||
+				    test_bit(LAD_TO_POST, &lad->lad_flags) ||
+				    test_bit(LAD_TO_DOUBLE_SCAN,
+					     &lad->lad_flags));
 
 		if (unlikely(lfsck_should_stop(lfsck)))
 			GOTO(cleanup, rc = lad->lad_post_result);
@@ -1781,7 +1784,7 @@ fini:
 
 	lfsck_thread_args_fini(lta);
 	if (xchg(&lad->lad_task, NULL) == NULL)
-		wait_var_event(lfsck, kthread_should_stop());
+		wait_var_event_idle(lfsck, kthread_should_stop());
 	set_bit(LAD_STOPPED, &lad->lad_flags);
 	wake_up_var(lfsck);
 	return rc;

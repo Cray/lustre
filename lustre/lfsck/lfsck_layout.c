@@ -1430,7 +1430,7 @@ lfsck_layout_lastid_load(const struct lu_env *env,
 			if (CFS_FAIL_CHECK(OBD_FAIL_LFSCK_DELAY4) &&
 			    cfs_fail_val > 0) {
 				up_write(&com->lc_sem);
-				wait_var_event_timeout(lfsck,
+				wait_var_event_idle_timeout(lfsck,
 					lfsck_should_stop(lfsck),
 					cfs_time_seconds(cfs_fail_val));
 				down_write(&com->lc_sem);
@@ -2770,8 +2770,8 @@ static int lfsck_layout_conflict_create(const struct lu_env *env,
 
 	ENTRY;
 	while (CFS_FAIL_CHECK(OBD_FAIL_LFSCK_DELAY3)) {
-		wait_var_event_timeout(lfsck, lfsck_should_stop(lfsck),
-				       cfs_time_seconds(cfs_fail_val));
+		wait_var_event_idle_timeout(lfsck, lfsck_should_stop(lfsck),
+					    cfs_time_seconds(cfs_fail_val));
 		if (lfsck_should_stop(lfsck))
 			RETURN(0);
 	}
@@ -5618,9 +5618,9 @@ static int lfsck_layout_scan_stripes(const struct lu_env *env,
 		if (unlikely(lovea_slot_is_dummy(objs)))
 			continue;
 
-		wait_var_event(lfsck, lfsck_should_stop(lfsck) ||
-				!lad->lad_task ||
-				lad->lad_prefetched < bk->lb_async_windows);
+		wait_var_event_idle(lfsck, lfsck_should_stop(lfsck) ||
+				    !lad->lad_task ||
+				    lad->lad_prefetched < bk->lb_async_windows);
 		if (lfsck_should_stop(lfsck) || !lad->lad_task)
 			GOTO(out, rc = 0);
 
@@ -6435,7 +6435,7 @@ static int lfsck_layout_slave_double_scan(const struct lu_env *env,
 		if (rc < 0)
 			GOTO(done, rc);
 
-		rc = wait_var_event_timeout(lfsck,
+		rc = wait_var_event_idle_timeout(lfsck,
 			lfsck_should_stop(lfsck) ||
 			lo->ll_flags & LF_INCOMPLETE ||
 			list_empty(&llsd->llsd_master_list),
