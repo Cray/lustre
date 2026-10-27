@@ -5432,6 +5432,142 @@ test_31h() {
 }
 run_test 31h "Repair the corrupted shard's name entry"
 
+cleanup_31i() {
+	local facet=$1
+	local backend=$2
+	local dev=$3
+	local masterdev=$4
+	local backend_busy=false
+	local rc=0
+
+	if do_facet $facet "mountpoint -q $backend"; then
+		unmount_fstype $facet $backend || {
+			backend_busy=true
+			rc=1
+		}
+	fi
+	if ! $backend_busy; then
+		do_facet $facet "rmdir $backend 2>/dev/null || true" || rc=1
+	fi
+	if ! do_facet mds1 "mountpoint -q $(facet_mntpt mds1)"; then
+		start mds1 $masterdev "$MOUNT_OPTS_NOSCRUB" || rc=1
+	fi
+	# Never start Lustre while its backend is still mounted directly.
+	if ! $backend_busy &&
+	   ! do_facet $facet "mountpoint -q $(facet_mntpt $facet)"; then
+		start $facet $dev "$MOUNT_OPTS_NOSCRUB" || rc=1
+	fi
+	if (( rc == 0 )); then
+		is_mounted $MOUNT || mount_client $MOUNT || rc=1
+	fi
+	return $rc
+}
+
+test_31i() {
+	[[ $PARALLEL == yes ]] && skip "not safe in parallel"
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	(( MDS1_VERSION > $(version_code 2.6.50) )) ||
+		skip "MDS older than 2.6.50, LU-5519"
+
+	local dir=${DIR:?}/${tdir:?}/striped_dir
+	local layout
+	local index
+	local fid
+	local fid_re='^\[0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+\]$'
+
+	check_mount_and_prep
+	$LFS mkdir -i 0 -c 2 -H fnv_1a_64 $dir ||
+		error "Fail to create striped directory"
+	layout=$($LFS getdirstripe $dir) || error "Fail to read directory LMV"
+	read -r index fid <<< "$(awk '$1 ~ /^[0-9]+$/ && ++n == 2 {
+		print $1, $2
+	}' <<< "$layout")" || error "Cannot find the remote shard"
+	[[ $index =~ ^[0-9]+$ && $fid =~ $fid_re ]] ||
+		error "Invalid remote shard: $index $fid"
+	(( index > 0 && index < MDSCOUNT )) ||
+		error "Unexpected remote MDT index: $index"
+
+	local facet=mds$((index + 1))
+	local dev=$(facet_device $facet)
+	local masterdev=$(facet_device mds1)
+	local backend=${TMP:?}/${tdir:?}.mdt
+	local name=${fid#\[}
+
+	[[ $(facet_fstype $facet) == ldiskfs ]] ||
+		skip "ldiskfs-only test due to backend shard removal"
+	name=${name%\]}
+	local shard=$backend/REMOTE_PARENT_DIR/$name
+
+	# With two FNV stripes, "a" maps to stripe 0 and "b" to stripe 1.
+	echo "surviving stripe" > $dir/a || error "Fail to write local shard"
+	stack_trap "cleanup_31i $facet $backend $dev $masterdev" EXIT
+
+	# Drop both the client cache and the master's cached remote object.
+	umount_client $MOUNT || error "Fail to unmount client"
+	stop mds1 || error "Fail to stop master MDT"
+	stop $facet || error "Fail to stop remote MDT"
+	do_facet $facet mkdir -p $backend ||
+		error "Fail to create backend mount"
+	mount_fstype $facet $backend || error "Fail to mount backend"
+	do_facet $facet test -d $shard ||
+		error "Remote shard is not a directory"
+	do_facet $facet $LL_DECODE_FILTER_FID $shard | grep -F "fid=$fid " ||
+		error "Remote shard has the wrong FID"
+
+	# Leave the master's LMV and internal FID:index entry untouched.
+	do_facet $facet rmdir $shard || error "Fail to remove remote shard"
+	do_facet $facet test ! -e $shard || error "Remote shard still exists"
+
+	# Offline unlink leaves stale OI mappings; rebuild before LFSCK.
+	do_facet $facet "rm -f $backend/oi.16*" ||
+		error "Fail to remove stale OI files"
+	unmount_fstype $facet $backend || error "Fail to unmount backend"
+	start mds1 $masterdev "$MOUNT_OPTS_NOSCRUB" ||
+		error "Fail to restart master MDT"
+	start $facet $dev "$MOUNT_OPTS_NOSCRUB" ||
+		error "Fail to restart remote MDT"
+	do_facet $facet $LCTL lfsck_start -M $(facet_svc $facet) -t scrub -r ||
+		error "Fail to rebuild remote OI mappings"
+	wait_update_facet $facet "$LCTL get_param -n \
+		osd-ldiskfs.$(facet_svc $facet).oi_scrub |
+		awk '/^status/ { print \\\$2 }'" completed $LTIME ||
+		error "Remote OI scrub did not complete"
+
+	cleanup_31i $facet $backend $dev $masterdev ||
+		error "Fail to restart Lustre after shard removal"
+	$LFS getdirstripe $dir | grep -F "$fid" ||
+		error "Dangling shard reference was not preserved"
+	ls -a $dir >/dev/null 2>&1 && error "Missing shard should break readdir"
+
+	$START_NAMESPACE -r -A -C || error "Fail to start namespace LFSCK"
+	wait_all_targets_blocked namespace completed 1
+
+	# A skipped lookup can increment counters without creating the shard.
+	umount_client $MOUNT || error "Fail to unmount client after LFSCK"
+	stop mds1 || error "Fail to stop master MDT after LFSCK"
+	stop $facet || error "Fail to stop remote MDT after LFSCK"
+	do_facet $facet mkdir -p $backend ||
+		error "Fail to create backend mount"
+	mount_fstype $facet $backend || error "Fail to mount repaired backend"
+	do_facet $facet test -d $shard ||
+		error "LFSCK did not recreate the shard"
+	do_facet $facet $LL_DECODE_FILTER_FID $shard | grep -F "fid=$fid " ||
+		error "LFSCK did not recreate the original shard FID"
+	cleanup_31i $facet $backend $dev $masterdev ||
+		error "Fail to restart Lustre after checking the shard"
+
+	[[ $($LFS getdirstripe -c $dir) == 2 ]] ||
+		error "LFSCK changed the directory stripe count"
+	ls -a $dir >/dev/null || error "Repaired directory cannot be listed"
+	echo "surviving stripe" | cmp - $dir/a || error "Local data changed"
+	touch $dir/b || error "Cannot create a file on the repaired shard"
+	[[ $($LFS getstripe -m $dir/b) == $index ]] ||
+		error "File was not created on the repaired MDT"
+	rm $dir/a $dir/b || error "Fail to remove test files"
+	rmdir $dir || error "Fail to remove repaired directory"
+}
+run_test 31i "LFSCK recreates a missing remote directory shard (LUS-11363)"
+
 test_32a()
 {
 	lfsck_prep 5 5
