@@ -396,6 +396,24 @@ void ptlrpc_at_set_req_timeout(struct ptlrpc_request *req)
 }
 EXPORT_SYMBOL(ptlrpc_at_set_req_timeout);
 
+/**
+ * Limit the timeout of recovery RPCs (replays, lock replays, final ping).
+ * The server prolongs them with early replies while they wait in the recovery
+ * queues, so a long AT based timeout only delays the resend of a lost RPC.
+ */
+void ptlrpc_at_set_recovery_timeout(struct ptlrpc_request *req)
+{
+	/* With AT off there are no early replies */
+	if (obd_at_off(req->rq_import->imp_obd) ||
+	    req->rq_timeout <= OBD_RECOVERY_RPC_TIMEOUT_MAX ||
+	    !(lustre_msg_get_flags(req->rq_reqmsg) &
+	      (MSG_REPLAY | MSG_REQ_REPLAY_DONE | MSG_LOCK_REPLAY_DONE)))
+		return;
+
+	req->rq_timeout = OBD_RECOVERY_RPC_TIMEOUT_MAX;
+	lustre_msg_set_timeout(req->rq_reqmsg, req->rq_timeout);
+}
+
 /* Adjust max service estimate based on server value */
 static void ptlrpc_at_adj_service(struct ptlrpc_request *req,
 				  timeout_t serv_est)
@@ -1560,11 +1578,14 @@ static int after_reply(struct ptlrpc_request *req)
 
 		/* Readjust the timeout for current conditions */
 		ptlrpc_at_set_req_timeout(req);
+		ptlrpc_at_set_recovery_timeout(req);
 		/*
 		 * delay resend to give a chance to the server to get ready.
 		 * The delay is increased by 1s on every resend and is capped to
 		 * the current request timeout (i.e. obd_timeout if AT is off,
-		 * or AT service time x 125% + 5s, see at_est2timeout)
+		 * or AT service time x 125% + 5s, see at_est2timeout). The
+		 * exception is recovery RPCs which are limited by
+		 * OBD_RECOVERY_RPC_TIMEOUT_MAX.
 		 */
 		if (req->rq_nr_resend > req->rq_timeout)
 			req->rq_sent = now + req->rq_timeout;
@@ -3423,6 +3444,7 @@ int ptlrpc_replay_req(struct ptlrpc_request *req)
 	req->rq_interpret_reply = ptlrpc_replay_interpret;
 	/* Readjust the timeout for current conditions */
 	ptlrpc_at_set_req_timeout(req);
+	ptlrpc_at_set_recovery_timeout(req);
 
 	/* Tell server net_latency to calculate how long to wait for reply. */
 	lustre_msg_set_service_timeout(req->rq_reqmsg,

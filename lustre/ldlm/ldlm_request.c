@@ -2619,6 +2619,7 @@ static int replay_one_lock(struct obd_import *imp, struct ldlm_lock *lock)
 	 * b=6063
 	 */
 	lustre_msg_set_flags(req->rq_reqmsg, MSG_REQ_REPLAY_DONE);
+	ptlrpc_at_set_recovery_timeout(req);
 
 	LDLM_DEBUG(lock, "replaying lock:");
 
