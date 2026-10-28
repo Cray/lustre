@@ -1610,6 +1610,7 @@ static int signal_completed_replay(struct obd_import *imp)
 	req->rq_send_state = LUSTRE_IMP_REPLAY_WAIT;
 	lustre_msg_add_flags(req->rq_reqmsg,
 			     MSG_LOCK_REPLAY_DONE | MSG_REQ_REPLAY_DONE);
+	ptlrpc_at_set_recovery_timeout(req);
 	if (obd_at_off(imp->imp_obd))
 		req->rq_timeout *= 3;
 	req->rq_no_delay = 1;

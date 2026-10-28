@@ -112,6 +112,8 @@ extern bool obd_enable_fname_encoding;
 #define OBD_IR_MGS_TIMEOUT	(4*obd_timeout)
 /* Unlink should happen within this many seconds. */
 #define PTLRPC_REQ_LONG_UNLINK	300
+/* Max client timeout of a recovery RPC prolonged by early replies. */
+#define OBD_RECOVERY_RPC_TIMEOUT_MAX	20
 
 /**
  * Time interval of shrink, if the client is "idle" more than this interval,
