@@ -1842,6 +1842,118 @@ test_65b() #bug 3055
 }
 run_test 65b "AT: verify early replies on packed reply / bulk"
 
+test_65c()
+{
+	(( $(at_max_get client) != 0 )) || skip "AT is disabled"
+
+	local clients=${CLIENTS:-$HOSTNAME}
+	local time_min=$(recovery_time_min)
+	local param="mdt.$FSNAME-MDT0000"
+	local mdc="mdc.${FSNAME}-MDT0000-mdc-*"
+	local replay_timeout=20
+	local netl
+	local resend
+	local hard
+	local deadline
+	local before
+	local old
+	local old_mdc_min
+	local client_min
+	local server_min
+	local status
+	local fail_loc
+	local evicted
+	local replayed
+	local duration
+
+	netl=$($LCTL get_param -n $mdc.timeouts |
+	       awk '/^network/ { print $4; exit }')
+	# With the limited timeout, the lost replay is resent by this time
+	# since the recovery start, it must fit the recovery window:
+	# - the client re-connect after the restart: RECONNECT_DELAY_MAX
+	#   (time_min / 2), the recovery may be started by another MDT;
+	# - the lost replay deadline: OBD_RECOVERY_RPC_TIMEOUT_MAX (20) + netl;
+	# - re-connect RTT and the resend delivery: netl + netl / 2;
+	# - processing slack: 5
+	resend=$((time_min / 2 + replay_timeout + 3 * netl + 5))
+	hard=$((resend > time_min ? resend : time_min))
+
+	old=$(do_facet mds1 "$LCTL get_param $param.recovery_time_soft \
+		$param.recovery_time_hard" | tr '\n' ' ')
+	mkdir_on_mdt0 $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+	replay_barrier mds1
+	# A slow create inflates the client MDT service estimate beyond the hard
+	# recovery timeout. The client takes it from the last reply, so no other
+	# RPCs to this portal till the failover: close goes to another one, no
+	# pings (the scheduled one is sent during the create).
+	stack_trap "$LCTL set_param $($LCTL get_param ping_interval)"
+	$LCTL set_param ping_interval=600
+	#define OBD_FAIL_MDS_DELAY_OPEN		 0x175
+	do_facet mds1 "$LCTL set_param fail_val=$hard fail_loc=0x80000175"
+	$MULTIOP $DIR/$tdir/$tfile Oc || error "multiop failed"
+	# rq_deadline = rq_sent + at_est2timeout(est) + NET AT
+	deadline=$($LCTL get_param -n $mdc.timeouts | awk -v netl=$netl \
+		'/^portal 12/ { print $5 + int($5 / 4) + 5 + netl; exit }')
+	echo "NET AT ${netl}s, limited replay resend ${resend}s," \
+	     "recovery_time_hard ${hard}s, AT based replay deadline ${deadline}s"
+	(( deadline > hard )) || error "AT based deadline $deadline small"
+
+	# Import state history uses wall-clock seconds, not $SECONDS.
+	before=$(date +%s)
+	stop mds1
+	change_active mds1
+	wait_for_facet mds1
+	# Keep NET AT unchanged if the client and server share a node.
+	old_mdc_min=$($LCTL get_param $mdc.at_min) ||
+		error "cannot read client at_min"
+	[[ -n $old_mdc_min ]] || error "cannot read client at_min"
+	old_mdc_min=${old_mdc_min//$'\n'/ }
+	client_min=$($LCTL get_param -n at_min) ||
+		error "cannot read global client at_min"
+	(( client_min > 0 )) || client_min=1
+	stack_trap "$LCTL set_param $old_mdc_min"
+	$LCTL set_param $mdc.at_min=$client_min ||
+		error "cannot set client at_min"
+
+	# Keep the server estimate high across reconnects and service partitions.
+	server_min=$(do_facet mds1 "$LCTL get_param at_min") ||
+		error "cannot read server at_min"
+	[[ -n $server_min ]] || error "empty server at_min"
+	stack_trap "do_facet mds1 $LCTL set_param $server_min"
+	do_facet mds1 "$LCTL set_param at_min=$hard" ||
+		error "cannot set server at_min"
+	# Drop a replay, the client is to resend it after re-connect
+	#define OBD_FAIL_TGT_REPLAY_DROP         0x707
+	do_facet mds1 "$LCTL set_param fail_loc=0x80000707"
+	mount_facet mds1 \
+		"-o recovery_time_hard=$hard,recovery_time_soft=$hard" ||
+		error "mount mds1 failed"
+	stack_trap "do_facet mds1 $LCTL set_param $old"
+
+	# Trigger reconnect on each client; the first df can fail during restart.
+	clients_up || clients_up || error "failover df: $?"
+	wait_clients_import_state "$clients" mds1 FULL
+
+	fail_loc=$(do_facet mds1 "$LCTL get_param -n fail_loc") ||
+		error "cannot read fail_loc"
+	(( (fail_loc & 0x4000ffff) == 0x40000707 )) ||
+		error "replay was not dropped"
+	evicted=$($LCTL get_param mdc.$FSNAME-MDT*.state |
+	  awk -F"[ [,]" '/EVICTED ]$/ { if (mx<$5) {mx=$5;} } END { print mx }')
+	(( ${evicted:-0} <= before )) || error "client evicted at $evicted"
+	status=$(do_facet mds1 "$LCTL get_param -n $param.recovery_status")
+	echo "$status"
+	duration=$(awk '/^recovery_duration:/ { print $2; exit }' <<< "$status")
+	[[ $duration =~ ^[0-9]+$ ]] || error "missing recovery duration"
+	(( duration >= replay_timeout )) ||
+		error "recovery completed too quickly to test replay timeout"
+	replayed=$(awk '/replayed_requests/ { n = $2 } END { print n + 0 }' \
+		<<< "$status")
+	(( replayed > 0 )) || error "nothing replayed, replay_barrier failed"
+	[[ -f $DIR/$tdir/$tfile ]] || error "replayed file is lost"
+}
+run_test 65c "AT: lost replay is resent within recovery window"
+
 test_66a() #bug 3055
 {
     remote_ost_nodsh && skip "remote OST with nodsh" && return 0
