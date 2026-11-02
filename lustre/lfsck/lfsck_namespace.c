@@ -5351,7 +5351,9 @@ int lfsck_namespace_repair_dangling(const struct lu_env *env,
 	if (rc != 0)
 		GOTO(log, rc);
 
-	rc = lfsck_namespace_check_exist(env, parent, child, lnr->lnr_name);
+	/* Shard FID:index entries live in the master, not its stripes. */
+	rc = lfsck_namespace_check_exist(env, dt_object_child(parent), child,
+					 lnr->lnr_name);
 	if (rc != 0)
 		GOTO(log, rc);
 
