@@ -8348,7 +8348,8 @@ static int osd_mount(const struct lu_env *env,
 	struct osd_thread_info *info = osd_oti_get(env);
 	struct lu_fid *fid = &info->oti_fid;
 	struct inode *inode;
-	int rc = 0, force_over_1024tb = 0;
+	int force_over_2048tb = 0;
+	int rc;
 
 	ENTRY;
 
@@ -8373,22 +8374,26 @@ static int osd_mount(const struct lu_env *env,
 #endif
 #if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(3, 0, 53, 0)
 	if (opts != NULL && strstr(opts, "force_over_128tb") != NULL) {
-		CWARN("force_over_128tb option is deprecated.  Filesystems smaller than 1024TB can be created without any force option. Use force_over_1024tb option for filesystems larger than 1024TB.\n");
+		CWARN("force_over_128tb option is deprecated.  Filesystems smaller than 2048TB can be created without any force option. Use force_over_2048tb option for filesystems larger than 2048TB.\n");
 	}
 #endif
 #if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(3, 1, 53, 0)
 	if (opts != NULL && strstr(opts, "force_over_256tb") != NULL) {
-		CWARN("force_over_256tb option is deprecated.  Filesystems smaller than 1024TB can be created without any force options. Use force_over_1024tb option for filesystems larger than 1024TB.\n");
+		CWARN("force_over_256tb option is deprecated.  Filesystems smaller than 2048TB can be created without any force option. Use force_over_2048tb option for filesystems larger than 2048TB.\n");
 	}
 #endif
 #if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(3, 2, 53, 0)
 	if (opts != NULL && strstr(opts, "force_over_512tb") != NULL) {
-		CWARN("force_over_512tb option is deprecated.  Filesystems smaller than 1024TB can be created without any force options. Use force_over_1024tb option for filesystems larger than 1024TB.\n");
+		CWARN("force_over_512tb option is deprecated.  Filesystems smaller than 2048TB can be created without any force option. Use force_over_2048tb option for filesystems larger than 2048TB.\n");
 	}
 #endif
-
-	if (opts != NULL && strstr(opts, "force_over_1024tb") != NULL)
-		force_over_1024tb = 1;
+#if LUSTRE_VERSION_CODE < OBD_OCD_VERSION(3, 3, 53, 0)
+	if (opts != NULL && strstr(opts, "force_over_1024tb") != NULL) {
+		CWARN("force_over_1024tb option is deprecated.  Filesystems smaller than 2048TB can be created without any force option. Use force_over_2048tb option for filesystems larger than 2048TB.\n");
+	}
+#endif
+	if (opts != NULL && strstr(opts, "force_over_2048tb") != NULL)
+		force_over_2048tb = 1;
 
 	__page = alloc_page(GFP_KERNEL);
 	if (__page == NULL)
@@ -8411,6 +8416,7 @@ static int osd_mount(const struct lu_env *env,
 			"force_over_256tb",
 			"force_over_512tb",
 			"force_over_1024tb",
+			"force_over_2048tb",
 			"resetoi",
 			NULL
 		};
@@ -8460,10 +8466,10 @@ static int osd_mount(const struct lu_env *env,
 		GOTO(out, rc);
 	}
 
-	if (ldiskfs_blocks_count(LDISKFS_SB(osd_sb(o))->s_es) <<
-				 osd_sb(o)->s_blocksize_bits > 1024ULL << 40 &&
-				 force_over_1024tb == 0) {
-		CERROR("%s: device %s LDISKFS has not been tested on filesystems larger than 1024TB and may cause data corruption. Use 'force_over_1024tb' mount option to override.\n",
+	if ((ldiskfs_blocks_count(LDISKFS_SB(osd_sb(o))->s_es) <<
+	     osd_sb(o)->s_blocksize_bits) > (2048ULL << 40) &&
+	    force_over_2048tb == 0) {
+		CERROR("%s: device %s LDISKFS has not been tested on filesystems larger than 2048TB and may cause data corruption. Use 'force_over_2048tb' mount option to override.\n",
 		       name, dev);
 		GOTO(out_mnt, rc = -EINVAL);
 	}
