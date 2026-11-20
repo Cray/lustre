@@ -3087,9 +3087,9 @@ next:
  *
  * If all the known name entries have been verified, then the object's hard
  * link attribute should match the object's linkEA entries count unless the
- * object's has too many hard link to be recorded in the linkEA. Such cases
- * should have been marked in the LFSCK trace file. Otherwise, trust the
- * linkEA to update the object's nlink attribute.
+ * object has too many hard links to be recorded in the linkEA. Even then the
+ * verified linkEA entries are a lower bound of the hard links, so raise the
+ * object's nlink attribute to the linkEA entries count if it is smaller.
  *
  * \param[in] env	pointer to the thread context
  * \param[in] com	pointer to the lfsck component
@@ -3162,11 +3162,10 @@ static int lfsck_namespace_repair_nlink(const struct lu_env *env,
 
 	/* XXX: Currently, we only update the nlink attribute if the known
 	 *	linkEA entries is larger than the nlink attribute. That is
-	 *	safe action.
+	 *	safe action, also if the linkEA has overflowed.
 	 */
 	if (la->la_nlink >= ldata.ld_leh->leh_reccount ||
-	    unlikely(la->la_nlink == 0 ||
-		     ldata.ld_leh->leh_overflow_time))
+	    unlikely(la->la_nlink == 0))
 		GOTO(unlock, rc = 0);
 
 	la->la_nlink = ldata.ld_leh->leh_reccount;
@@ -3460,7 +3459,8 @@ lfsck_namespace_linkea_stale_overflow(struct linkea_data *ldata,
  * all of them, then overflow timestamp will be set in the linkEA header.
  * If some hard links are removed after that, then it is possible to hold
  * other missed linkEA entries. If the namespace LFSCK have added all the
- * related linkEA entries, then it will remove the overflow timestamp.
+ * related linkEA entries, so that their count matches the object's nlink
+ * attribute, then it will remove the overflow timestamp.
  *
  * \param[in] env	pointer to the thread context
  * \param[in] com	pointer to the lfsck component
@@ -3476,19 +3476,29 @@ static int lfsck_namespace_linkea_clear_overflow(const struct lu_env *env,
 						 struct linkea_data *ldata,
 						 struct dt_object *obj)
 {
+	struct lfsck_thread_info *info = lfsck_env_info(env);
 	struct lfsck_namespace *ns = com->lc_file_ram;
 	struct lfsck_instance *lfsck = com->lc_lfsck;
 	struct dt_device *dev = lfsck_obj2dev(obj);
 	struct thandle *th = NULL;
 	struct lustre_handle lh = { 0 };
 	struct lu_buf linkea_buf;
+	struct lu_attr *la = &info->lti_la;
 	int rc = 0;
 
 	ENTRY;
 	LASSERT(!dt_object_remote(obj));
 
-	if (lfsck->li_bookmark_ram.lb_param & LPF_DRYRUN)
-		GOTO(log, rc = 1);
+	if (lfsck->li_bookmark_ram.lb_param & LPF_DRYRUN) {
+		/* Count only the objects that the real run would repair,
+		 * see the nlink check below.
+		 */
+		rc = dt_attr_get(env, obj, la);
+		if (rc == 0 && la->la_nlink == ldata->ld_leh->leh_reccount)
+			rc = 1;
+
+		GOTO(log, rc);
+	}
 
 	rc = lfsck_ibits_lock(env, lfsck, obj, &lh,
 			      MDS_INODELOCK_UPDATE, LCK_PW);
@@ -3515,6 +3525,21 @@ static int lfsck_namespace_linkea_clear_overflow(const struct lu_env *env,
 		GOTO(unlock, rc);
 
 	if (unlikely(!lfsck_namespace_linkea_stale_overflow(ldata, ns)))
+		GOTO(unlock, rc = 0);
+
+	/* The overflow timestamp means that some hard links may be missing
+	 * from the linkEA, so e2fsck does not trust the linkEA to fix the
+	 * object's nlink. Clear it only when the nlink confirms that all the
+	 * hard links are in the linkEA. A larger nlink means that some links
+	 * still do not fit. A smaller one is wrong itself: the double scan
+	 * raises it to the count of the verified linkEA entries, and a later
+	 * LFSCK run clears the timestamp.
+	 */
+	rc = dt_attr_get(env, obj, la);
+	if (rc != 0)
+		GOTO(unlock, rc);
+
+	if (la->la_nlink != ldata->ld_leh->leh_reccount)
 		GOTO(unlock, rc = 0);
 
 	ldata->ld_leh->leh_overflow_time = 0;
@@ -4091,8 +4116,11 @@ out:
 				       PFID(lfsck_dto2fid(child)),
 				       la->la_nlink, count,
 				       lfsck_object_type(child));
-			} else if (la->la_nlink < count &&
-				   likely(!ldata.ld_leh->leh_overflow_time)) {
+			} else if (la->la_nlink < count) {
+				/* All the linkEA entries left are verified,
+				 * so @count is a lower bound of the hard
+				 * links even if the linkEA has overflowed.
+				 */
 				rc = lfsck_namespace_repair_nlink(env, com,
 								  child, la);
 				if (rc > 0) {
