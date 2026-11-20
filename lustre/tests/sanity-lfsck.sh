@@ -6893,6 +6893,123 @@ test_47() {
 }
 run_test 47 "LFSCK waiting in phase2 is not reported as hung task"
 
+test_56a() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+
+	# An object with more hard links than the linkEA can hold has the
+	# linkEA overflow timestamp set.  The timestamp stops e2fsck from
+	# dropping the hard links missed by the linkEA from the object's
+	# nlink, so the namespace LFSCK must keep it while the linkEA still
+	# cannot hold all the hard links.
+	check_mount_and_prep
+
+	$LFS mkdir -i 0 $DIR/$tdir/guard || error "(1) Fail to mkdir"
+	touch $DIR/$tdir/guard/f0 || error "(2) Fail to create"
+
+	# The linkEA holds 4KiB at most, that is fewer than 200 links with
+	# the 'hlinkkkkkkN' names, so the linkEA will overflow.  The links
+	# are spread over two MDTs, as in the original report (LUS-13524).
+	$LFS mkdir -c 2 -i 0 $DIR/$tdir/foo || error "(3) Fail to mkdir"
+	createmany -l $DIR/$tdir/guard/f0 $DIR/$tdir/foo/hlinkkkkkk 200 ||
+		error "(4) Fail to hard link"
+
+	# make sure that the overflow timestamp is older than the LFSCK start
+	sleep 3
+
+	$START_NAMESPACE -r -A ||
+		error "(5) Fail to start LFSCK for namespace"
+
+	wait_all_targets_blocked namespace completed 6
+
+	local cleared=$($SHOW_NAMESPACE |
+			 awk '/^linkea_overflow_cleared/ { print $2 }')
+	(( cleared == 0 )) ||
+		error "(7) Fail to keep the linkEA overflow: $cleared"
+
+	local repaired=$($SHOW_NAMESPACE |
+			 awk '/^nlinks_repaired/ { print $2 }')
+	(( repaired == 0 )) ||
+		error "(8) Unexpected nlink repaired: $repaired"
+
+	local nlink=$(stat -c %h $DIR/$tdir/guard/f0)
+	(( nlink == 201 )) ||
+		error "(9) The object's nlink is $nlink, expected 201"
+
+	rm -rf $DIR/$tdir/foo $DIR/$tdir/guard || error "(10) Fail to cleanup"
+}
+run_test 56a "LFSCK keeps linkEA overflow while the links do not fit"
+
+test_56b() {
+	# An object with the linkEA overflow timestamp may have nlink below
+	# the count of its linkEA entries, all of them valid.  The namespace
+	# LFSCK must raise the nlink to that count, and keep the timestamp
+	# until a later run finds the nlink and the linkEA in agreement.
+	check_mount_and_prep
+
+	$LFS mkdir -i 0 $DIR/$tdir/guard || error "(1) Fail to mkdir"
+	touch $DIR/$tdir/guard/f0 || error "(2) Fail to create"
+
+	# 200 links overflow the linkEA, see test_56a.  Only the first ones
+	# fit, keep 50 of them: the linkEA holds all the links that are left,
+	# but the overflow timestamp stays.
+	$LFS mkdir -i 0 $DIR/$tdir/foo || error "(3) Fail to mkdir"
+	createmany -l $DIR/$tdir/guard/f0 $DIR/$tdir/foo/hlinkkkkkk 200 ||
+		error "(4) Fail to hard link"
+	unlinkmany $DIR/$tdir/foo/hlinkkkkkk 50 150 ||
+		error "(5) Fail to unlink"
+
+	# one more link, it is in the linkEA but not counted in the nlink
+	#define OBD_FAIL_LFSCK_LESS_NLINK	0x1626
+	do_facet mds1 $LCTL set_param fail_loc=0x1626
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0"
+	ln $DIR/$tdir/guard/f0 $DIR/$tdir/foo/h1 ||
+		error "(6) Fail to hard link"
+	do_facet mds1 $LCTL set_param fail_loc=0
+
+	cancel_lru_locks mdc
+	local nlink=$(stat -c %h $DIR/$tdir/guard/f0)
+	(( nlink == 51 )) || error "(7) Cannot inject error: nlink $nlink"
+
+	# make sure that the overflow timestamp is older than the LFSCK start
+	sleep 3
+
+	$START_NAMESPACE -r -A ||
+		error "(8) Fail to start LFSCK for namespace"
+
+	wait_all_targets_blocked namespace completed 9
+
+	local repaired=$($SHOW_NAMESPACE |
+			 awk '/^nlinks_repaired/ { print $2 }')
+	(( repaired == 1 )) || error "(10) Fail to repair nlink: $repaired"
+
+	local cleared=$($SHOW_NAMESPACE |
+			 awk '/^linkea_overflow_cleared/ { print $2 }')
+	(( cleared == 0 )) ||
+		error "(11) Clear the linkEA overflow too early: $cleared"
+
+	cancel_lru_locks mdc
+	nlink=$(stat -c %h $DIR/$tdir/guard/f0)
+	(( nlink == 52 )) ||
+		error "(12) The object's nlink is $nlink, expected 52"
+
+	# the nlink matches the linkEA now, so the next run clears it
+	$START_NAMESPACE -r -A ||
+		error "(13) Fail to start LFSCK for namespace"
+
+	wait_all_targets_blocked namespace completed 14
+
+	cleared=$($SHOW_NAMESPACE |
+		  awk '/^linkea_overflow_cleared/ { print $2 }')
+	(( cleared == 1 )) ||
+		error "(15) Fail to clear the linkEA overflow: $cleared"
+
+	repaired=$($SHOW_NAMESPACE |
+		   awk '/^nlinks_repaired/ { print $2 }')
+	(( repaired == 0 )) ||
+		error "(16) Unexpected nlink repaired: $repaired"
+}
+run_test 56b "LFSCK repairs nlink of an object with linkEA overflow"
+
 # restore MDS/OST size
 MDSSIZE=${SAVED_MDSSIZE}
 OSTSIZE=${SAVED_OSTSIZE}
