@@ -1256,11 +1256,15 @@ struct thandle *osp_get_storage_thandle(const struct lu_env *env,
 /**
  * osp_check_and_set_rpc_version() - Set version for the transaction
  * @oth: osp thandle to be set version.
- * @obj: arshad
+ * @obj: object to check for staleness, or NULL to skip the check
  *
  * Set the version for the transaction and add the request to
  * the sending list, then after transaction stop, the request
  * will be sent in the order of version by the sending thread.
+ *
+ * The remote target applies requests in version order, so a request
+ * must get its version from its first llog write, done under the llog
+ * lock, to keep the remote update llog in index order (LU-15444).
  *
  * Return %0 if set version succeeds or %negative errno if set version fails.
  */
@@ -1278,7 +1282,7 @@ int osp_check_and_set_rpc_version(struct osp_thandle *oth,
 
 	spin_lock(&ou->ou_lock);
 	spin_lock(&oth->ot_our->our_list_lock);
-	if (obj->opo_stale) {
+	if (obj && obj->opo_stale) {
 		spin_unlock(&oth->ot_our->our_list_lock);
 		spin_unlock(&ou->ou_lock);
 		return -ESTALE;
@@ -1581,6 +1585,10 @@ int osp_trans_stop(const struct lu_env *env, struct dt_device *dt,
 		osp_trans_callback(env, oth, -EIO);
 		GOTO(out, rc = -EIO);
 	}
+
+	/* a destroy without llog write must not overtake writes (LU-16159) */
+	if (our->our_need_version && th->th_result == 0)
+		osp_check_and_set_rpc_version(oth, NULL);
 
 	CDEBUG(D_HA, "%s: add oth %p with version %llu\n",
 	       osp->opd_obd->obd_name, oth, our->our_version);

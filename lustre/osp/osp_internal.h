@@ -100,7 +100,9 @@ struct osp_update_request {
 	/* linked to the list(ou_list) in osp_updates */
 	struct list_head		our_list;
 	__u32				our_batchid;
-	__u32				our_req_ready:1;
+	__u32				our_req_ready:1,
+	/* has a destroy, take a version in osp_trans_stop() if not set */
+					our_need_version:1;
 
 };
 

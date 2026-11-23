@@ -1049,7 +1049,6 @@ static int osp_md_destroy(const struct lu_env *env, struct dt_object *dt,
 	struct osp_object *o = dt2osp_obj(dt);
 	struct osp_device *osp = lu2osp_dev(dt->do_lu.lo_dev);
 	struct osp_update_request *update;
-	struct osp_thandle *oth = thandle_to_osp_thandle(th);
 	int rc = 0;
 	ENTRY;
 
@@ -1066,10 +1065,11 @@ static int osp_md_destroy(const struct lu_env *env, struct dt_object *dt,
 		RETURN(rc);
 
 	/*
-	 * the object can be stale (due to lost LDLM lock), but
-	 * we still want to destroy it
+	 * Take the RPC version later, at the update llog write or in
+	 * osp_trans_stop(), even if the object is stale: taking it here
+	 * reorders the remote update llog (LU-15444).
 	 */
-	osp_check_and_set_rpc_version(oth, o);
+	update->our_need_version = 1;
 
 	/* retain the object and it's status until it's destroyed on remote */
 	rc = osp_insert_update_callback(env, update, o, NULL,
