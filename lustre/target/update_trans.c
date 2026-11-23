@@ -1006,6 +1006,9 @@ stop_master_trans:
 	/* Step 3: write updates to other MDTs */
 	if (write_updates) {
 		struct llog_update_record *lur;
+
+		/* window before the update llog records are added */
+		CFS_FAIL_TIMEOUT(OBD_FAIL_UPDATE_LOG_DELAY, cfs_fail_val);
 		if (CFS_FAIL_PRECHECK(OBD_FAIL_OUT_OBJECT_MISS)) {
 			if (cfs_fail_val == 1) {
 				long timeout = cfs_time_seconds(1) / 10;

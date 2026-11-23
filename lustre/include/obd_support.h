@@ -718,6 +718,8 @@ extern bool obd_enable_fname_encoding;
 #define OBD_FAIL_BUT_UPDATE_NET_REP	0x170a
 #define OBD_FAIL_OUT_DROP_DESTROY	0x170b
 #define OBD_FAIL_OUT_DROP_PROJID_SET	0x170c
+/* 0x170d-0x170f are taken in master and open changes */
+#define OBD_FAIL_UPDATE_LOG_DELAY	0x1710
 
 /* MIGRATE */
 #define OBD_FAIL_MIGRATE_ENTRIES		0x1801

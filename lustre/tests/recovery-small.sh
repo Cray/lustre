@@ -3937,6 +3937,89 @@ test_163() {
 }
 run_test 163 "changelog check for fail write and processing records"
 
+test_169() {
+	(( MDSCOUNT >= 2 )) || skip "needs >= 2 MDTs"
+	remote_mds_nodsh && skip "remote MDS with nodsh"
+	(( MDS1_VERSION >= $(version_code 2.17.0) )) ||
+		skip "Need MDS >= 2.17.0 for update llog order fix"
+
+	local osp=$FSNAME-MDT0001-osp-MDT0000
+	local saved_debug=$(do_facet mds1 $LCTL get_param -n debug)
+	local dk=$TMP/$tfile.dk
+	local pause=10
+
+	test_mkdir -i 0 $DIR/$tdir || error "mkdir $tdir failed"
+	$LFS mkdir -i 0 $DIR/$tdir/a || error "mkdir a failed"
+	$LFS mkdir -i 0 $DIR/$tdir/b || error "mkdir b failed"
+	# rmdir of a striped dir destroys the MDT0001 stripe through OSP
+	$LFS mkdir -i 0,1 $DIR/$tdir/a/striped || error "mkdir a/striped failed"
+
+	stack_trap "do_facet mds1 \"$LCTL set_param debug='$saved_debug'\""
+	do_facet mds1 "$LCTL set_param debug='+info +ha'"
+	do_facet mds1 $LCTL clear
+
+	# pause the rmdir before it adds its update llog records
+	#define OBD_FAIL_UPDATE_LOG_DELAY	0x1710
+	stack_trap "do_facet mds1 $LCTL set_param fail_loc=0 fail_val=0"
+	do_facet mds1 $LCTL set_param fail_val=$pause fail_loc=0x80001710
+	rmdir $DIR/$tdir/a/striped &
+	local pid=$!
+
+	wait_update_facet mds1 "$LCTL get_param -n fail_loc" \
+		"$((0xc0000000 | 0x1710))" 30 || error "fail_loc not hit"
+
+	# MDT0000 adds an update llog record on MDT0001 while the rmdir waits
+	local start=$SECONDS
+
+	$LFS mkdir -i 0,1 $DIR/$tdir/b/striped || error "mkdir b/striped failed"
+
+	local elapsed=$((SECONDS - start))
+
+	wait $pid || error "rmdir a/striped failed"
+
+	# pair the llog index and RPC version of each OSP sub-transaction
+	do_facet mds1 $LCTL dk > $dk || error "dk failed"
+	stack_trap "rm -f $dk"
+
+	local order=$(awk -F: -v osp="$osp" '
+		index($0, osp ": Add update log ") {
+			rec = $0
+			sub(/.*Add update log /, "", rec)
+			sub(/: rc = .*/, "", rec)
+			pend[$6] = rec
+			next
+		}
+		index($0, osp ": add oth ") && ($6 in pend) {
+			n = split($0, w, " ")
+			print w[n], pend[$6]
+			delete pend[$6]
+		}' $dk | sort -n)
+
+	echo "$order"
+	# MDT0001 applies them by version, so the llog index must follow
+	awk 'NF {
+		fid = idx = $2
+		sub(/\.[0-9]+$/, "", fid)
+		sub(/.*\./, "", idx)
+		if ((fid in last) && idx + 0 < last[fid]) {
+			print "version " $1 " idx " idx " < " last[fid]
+			bad = 1
+		}
+		last[fid] = idx + 0
+		recs++
+	} END {
+		if (recs < 2) {
+			print "only " recs + 0 " update llog records found"
+			bad = 1
+		}
+		exit bad
+	}' <<< "$order" || error "update llog records out of order"
+
+	(( elapsed < pause / 2 )) ||
+		error "mkdir waited ${elapsed}s for the paused rmdir"
+}
+run_test 169 "DNE: update llog order with a remote destroy"
+
 test_170() {
 	remote_ost_nodsh && skip "remote OST with nodsh"
 	(( "$OST1_VERSION" >= $(version_code 2.17.53) )) ||
