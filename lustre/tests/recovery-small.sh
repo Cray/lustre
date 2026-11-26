@@ -3710,6 +3710,53 @@ test_160() {
 }
 run_test 160 "MDT destroys are blocked by grouplocks"
 
+test_205() {
+	local inflight
+	local i
+	local osc=$($LCTL dl | awk "/ $FSNAME-OST0000-osc-[^M]/ { print \$4 }")
+
+	[[ -n "$osc" ]] || error "no client OSC for OST0000"
+	$LFS setstripe -c 1 -i 0 $DIR/$tfile || error "setstripe failed"
+	# cache a write lock, so that the write below needs no enqueue
+	dd if=/dev/zero of=$DIR/$tfile bs=2M count=1 oflag=direct \
+		conv=notrunc || error "first write failed"
+
+	# lose the reply to the next OST_CONNECT, so that the import stays
+	# in CONNECTING and the write below waits on the delayed list
+#define OBD_FAIL_OST_CONNECT_NET2	 0x225
+	do_facet ost1 $LCTL set_param fail_loc=0x80000225
+	stack_trap "do_facet ost1 $LCTL set_param fail_loc=0"
+	$LCTL set_param osc.$osc.import=connection=$($LCTL get_param -n \
+		osc.$osc.ost_conn_uuid) || error "can't reconnect $osc"
+	wait_osc_import_state client ost1 CONNECTING
+
+	# when the import is FULL again, the first send of the woken BRW
+	# (the resend branch of ptlrpc_check_set()) gets -ENOMEM from
+	# ptlrpc_register_bulk() (needs more than one MD: 2MB)
+#define OBD_FAIL_PTLRPC_BULK_ATTACH	 0x521
+	$LCTL set_param fail_loc=0x80000521
+	stack_trap "$LCTL set_param fail_loc=0"
+	# notrunc: no OST_PUNCH, the BRW is the first RPC to wait
+	dd if=/dev/zero of=$DIR/$tfile bs=2M count=1 oflag=direct \
+		conv=notrunc || error "second write failed"
+	(( $($LCTL get_param -n fail_loc) == 0xc0000521 )) ||
+		error "OBD_FAIL_PTLRPC_BULK_ATTACH was not hit"
+	wait_osc_import_ready client ost1
+
+	# the failed send must not stay accounted in imp_inflight, or
+	# ptlrpc_invalidate_import() (umount, eviction) waits forever
+	for ((i = 0; i < 30; i++)); do
+		inflight=$($LCTL get_param -n osc.$osc.import |
+			   awk '/inflight:/ { print $2 }')
+		(( inflight == 0 )) && break
+		sleep 1
+	done
+	$LCTL get_param osc.$osc.import | grep -A2 "rpcs:"
+	(( inflight == 0 )) ||
+		error "$osc: $inflight RPC(s) still inflight when idle"
+}
+run_test 205 "ENOMEM on resend of a delayed BRW leaks no inflight RPC"
+
 complete $SECONDS
 check_and_cleanup_lustre
 exit_status
