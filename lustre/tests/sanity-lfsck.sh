@@ -6705,6 +6705,58 @@ test_63() {
 }
 run_test 63 "OI scrub waiting for LFSCK is not reported as hung task"
 
+test_47() {
+	local hung=/proc/sys/kernel/hung_task
+	local timeout warnings panic
+	local nlines
+	local msgs
+
+	do_facet mds1 "test -w ${hung}_timeout_secs" ||
+		skip "no hung task detector on mds1"
+
+	lfsck_prep 1 1
+
+	read timeout warnings panic <<< $(do_facet mds1 \
+		"cat ${hung}_timeout_secs ${hung}_warnings ${hung}_panic" |
+		tr '\n' ' ')
+	# cat prints one value per line while read takes a single line,
+	# and some kernels leave these sysctls empty after boot
+	[ -n "$timeout" ] || timeout=120
+	[ -n "$warnings" ] || warnings=10
+	[ -n "$panic" ] || panic=0
+	stack_trap "do_facet mds1 'echo $timeout > ${hung}_timeout_secs; \
+		echo $warnings > ${hung}_warnings; echo $panic > ${hung}_panic'"
+	do_facet mds1 "echo 0 > ${hung}_panic; echo -1 > ${hung}_warnings; \
+		echo 3 > ${hung}_timeout_secs"
+	nlines=$(do_facet mds1 "dmesg | wc -l")
+
+	#define OBD_FAIL_LFSCK_DELAY3		0x1602
+	do_facet mds1 $LCTL set_param fail_val=10 fail_loc=0x1602
+	stack_trap "do_facet mds1 $LCTL set_param fail_val=0 fail_loc=0"
+	$START_LAYOUT -r -o || error "(1) Fail to start LFSCK for layout"
+
+	wait_update_facet mds1 "$LCTL get_param -n \
+		mdd.$(facet_svc mds1).lfsck_layout |
+		awk '/^status/ { print \\\$2 }'" "scanning-phase2" 32 ||
+		error "(2) MDS1 is not the expected 'scanning-phase2'"
+	# several hung task check periods while in phase2
+	sleep 15
+
+	msgs=$(do_facet mds1 "dmesg | tail -n +$((nlines + 1))" |
+	       grep "task lfsck.*blocked for more than")
+	do_facet mds1 $LCTL set_param fail_val=0 fail_loc=0
+
+	wait_update_facet mds1 "$LCTL get_param -n \
+		mdd.$(facet_svc mds1).lfsck_layout |
+		awk '/^status/ { print \\\$2 }'" "completed" $LTIME || {
+		$SHOW_LAYOUT
+		error "(3) MDS1 is not the expected 'completed'"
+	}
+
+	[[ -z "$msgs" ]] || error "(4) LFSCK thread reported hung: $msgs"
+}
+run_test 47 "LFSCK waiting in phase2 is not reported as hung task"
+
 # restore MDS/OST size
 MDSSIZE=${SAVED_MDSSIZE}
 OSTSIZE=${SAVED_OSTSIZE}
