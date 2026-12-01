@@ -37,7 +37,7 @@ struct tnt_nidlist {
 	char	     tnl_nids[][LNET_NIDSTR_SIZE];
 };
 
-#define TNL_SIZE(count) (LNET_NIDSTR_SIZE * count + \
+#define TNL_SIZE(count) (LNET_NIDSTR_SIZE * (count) + \
 			 offsetof(struct tnt_nidlist, tnl_nids))
 
 struct mgs_nidtbl_target {
@@ -232,7 +232,7 @@ void mgs_revoke_lock(struct mgs_device *mgs, struct fs_db *fsdb,
 
 /* mgs_nids.c */
 int  mgs_ir_update(const struct lu_env *env, struct mgs_device *mgs,
-		   struct mgs_target_info *mti);
+		   struct mgs_target_info *mti, bool incremental_update);
 int mgs_ir_init_fs(const struct lu_env *env, struct mgs_device *mgs,
 		   struct fs_db *fsdb);
 void mgs_ir_fini_fs(struct mgs_device *mgs, struct fs_db *fsdb);

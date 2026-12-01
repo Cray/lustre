@@ -425,8 +425,8 @@ static int mgs_tnl_update(struct mgs_nidtbl_target *tgt, unsigned long net,
 {
 	struct tnt_nidlist *tnl, *oldtnl;
 	size_t newsize, oldsize = 0;
-	unsigned int tnl_off = 0;
-	int i, rc;
+	unsigned int tnl_off = 0, i;
+	int rc;
 
 	if (net == LNET_NETNUM(LNET_NET_ANY))
 		return 0;
@@ -488,7 +488,303 @@ static int mgs_tnl_update(struct mgs_nidtbl_target *tgt, unsigned long net,
 	return rc;
 }
 
-static unsigned int mti_nidnet(struct mgs_target_info *mti, int i)
+static unsigned int mti_nidnet(struct mgs_target_info *mti, unsigned int i);
+
+struct mgs_nid_update {
+	unsigned long		 mnu_net;
+	struct tnt_nidlist	*mnu_tnl;
+	struct tnt_nidlist	*mnu_old_tnl;
+};
+
+static void mgs_free_nid_update(struct tnt_nidlist *tnl)
+{
+	if (tnl)
+		OBD_FREE(tnl, tnl->tnl_size);
+}
+
+static void mgs_tnl_copy_nids(struct tnt_nidlist *tnl,
+			      struct mgs_target_info *mti,
+			      unsigned int mti_off, unsigned int tnl_off,
+			      unsigned int count)
+{
+	unsigned int i;
+
+	if (target_supports_large_nid(mti)) {
+		memcpy(&tnl->tnl_nids[tnl_off], &mti->mti_nidlist[mti_off],
+		       count * LNET_NIDSTR_SIZE);
+	} else {
+		for (i = 0; i < count; i++)
+			libcfs_nid2str_r(mti->mti_nids[mti_off + i],
+					 tnl->tnl_nids[tnl_off + i],
+					 LNET_NIDSTR_SIZE);
+	}
+}
+
+static struct tnt_nidlist *mgs_tnl_create(unsigned long net,
+					  struct tnt_nidlist *oldtnl,
+					  struct mgs_target_info *mti,
+					  unsigned int mti_off,
+					  unsigned int count,
+					  u64 version,
+					  int *rc)
+{
+	struct tnt_nidlist *tnl;
+	size_t newsize, oldsize = oldtnl ? oldtnl->tnl_size : 0;
+
+	newsize = TNL_SIZE(max_t(unsigned int, count, 4));
+	newsize = size_roundup_power2(newsize);
+	if (oldsize > newsize)
+		newsize = oldsize;
+
+	OBD_ALLOC(tnl, newsize);
+	if (!tnl) {
+		*rc = -ENOMEM;
+		CERROR("%s: can't allocate nidlist, rc = %d\n",
+		       mti->mti_svname, *rc);
+		return NULL;
+	}
+
+	CDEBUG(D_MGS, "nidtbl: write %u NIDs to NET #%lu\n", count, net);
+	mgs_tnl_copy_nids(tnl, mti, mti_off, 0, count);
+
+	tnl->tnl_size = newsize;
+	tnl->tnl_count = count;
+	tnl->tnl_version = version;
+	*rc = 0;
+	return tnl;
+}
+
+static int mgs_tnl_append(struct tnt_nidlist **tnlp,
+			  struct mgs_target_info *mti,
+			  unsigned int mti_off, unsigned int count)
+{
+	struct tnt_nidlist *tnl = *tnlp;
+	struct tnt_nidlist *newtnl;
+	unsigned int tnl_off = tnl->tnl_count;
+	size_t newsize = TNL_SIZE(tnl_off + count);
+
+	if (newsize > tnl->tnl_size) {
+		newsize = size_roundup_power2(newsize);
+		OBD_ALLOC(newtnl, newsize);
+		if (!newtnl) {
+			CERROR("%s: can't allocate nidlist\n", mti->mti_svname);
+			return -ENOMEM;
+		}
+
+		memcpy(newtnl, tnl, TNL_SIZE(tnl_off));
+		newtnl->tnl_size = newsize;
+		mgs_free_nid_update(tnl);
+		*tnlp = newtnl;
+	} else {
+		newtnl = tnl;
+	}
+
+	mgs_tnl_copy_nids(newtnl, mti, mti_off, tnl_off, count);
+	newtnl->tnl_count = tnl_off + count;
+
+	return 0;
+}
+
+static bool mgs_nid_updates_contain_net(const struct mgs_nid_update *updates,
+						unsigned int nr_updates,
+						unsigned long net)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr_updates; i++) {
+		if (updates[i].mnu_net == net)
+			return true;
+	}
+
+	return false;
+}
+
+static void mgs_free_nid_updates(struct mgs_nid_update *updates,
+					 unsigned int nr_updates,
+					 unsigned int update_cap)
+{
+	unsigned int i;
+
+	if (!updates)
+		return;
+
+	for (i = 0; i < nr_updates; i++)
+		mgs_free_nid_update(updates[i].mnu_tnl);
+
+	OBD_FREE_PTR_ARRAY(updates, update_cap);
+}
+
+static int mgs_stage_nid_updates(struct mgs_nidtbl_target *tgt,
+					 struct mgs_target_info *mti,
+					 u64 version,
+					 struct mgs_nid_update **update_list,
+					 unsigned int *nr_updates)
+{
+	struct mgs_nid_update *updates;
+	unsigned int capacity = mti->mti_nid_count;
+	unsigned long net;
+	unsigned int nr = 0, i;
+	int rc = 0;
+
+	*update_list = NULL;
+	*nr_updates = 0;
+	if (capacity == 0)
+		return -EINVAL;
+
+	OBD_ALLOC_PTR_ARRAY(updates, capacity);
+	if (!updates)
+		return -ENOMEM;
+
+	for (i = 0; i < mti->mti_nid_count; ) {
+		unsigned int cnt = 1;
+		unsigned int j;
+
+		net = mti_nidnet(mti, i);
+		while (i + cnt < mti->mti_nid_count &&
+		       mti_nidnet(mti, i + cnt) == net)
+			cnt++;
+
+		if (net == LNET_NETNUM(LNET_NET_ANY)) {
+			i += cnt;
+			continue;
+		}
+
+		for (j = 0; j < nr; j++)
+			if (updates[j].mnu_net == net)
+				break;
+
+		if (j < nr) {
+			rc = mgs_tnl_append(&updates[j].mnu_tnl, mti, i, cnt);
+			if (rc)
+				goto out;
+		} else {
+			updates[nr].mnu_net = net;
+			updates[nr].mnu_tnl = mgs_tnl_create(net,
+						      xa_load(&tgt->mnt_xa_nids,
+							      net),
+						      mti, i, cnt, version,
+						      &rc);
+			if (rc)
+				goto out;
+			nr++;
+		}
+
+		i += cnt;
+	}
+
+	/* Keep the old lists if every NID failed to parse. */
+	if (nr == 0) {
+		CERROR("%s: no valid NIDs in full registration\n",
+		       mti->mti_svname);
+		rc = -EINVAL;
+		goto out;
+	}
+
+	*update_list = updates;
+	*nr_updates = nr;
+	return 0;
+
+out:
+	mgs_free_nid_updates(updates, nr, capacity);
+	return rc;
+}
+
+static int mgs_commit_nid_updates(struct mgs_nidtbl_target *tgt,
+					  struct mgs_nid_update *updates,
+					  unsigned int nr_updates,
+					  const char *svname)
+{
+	unsigned int i;
+	int rc;
+
+	for (i = 0; i < nr_updates; i++) {
+		struct tnt_nidlist *old_tnl;
+
+		old_tnl = xa_store(&tgt->mnt_xa_nids, updates[i].mnu_net,
+				   updates[i].mnu_tnl, GFP_KERNEL);
+		rc = xa_err(old_tnl);
+		if (rc)
+			goto rollback;
+
+		updates[i].mnu_old_tnl = old_tnl;
+		updates[i].mnu_tnl = NULL;
+	}
+
+	return 0;
+
+rollback:
+	while (i-- > 0) {
+		struct tnt_nidlist *tnl;
+
+		if (updates[i].mnu_old_tnl) {
+			int rc2;
+
+			tnl = xa_store(&tgt->mnt_xa_nids, updates[i].mnu_net,
+				       updates[i].mnu_old_tnl, GFP_KERNEL);
+			rc2 = xa_err(tnl);
+			if (rc2) {
+				/* the new list stays in the table, only the
+				 * old one is dropped
+				 */
+				CERROR("%s: nidtbl: can't restore NIDs of net %lu during rollback: rc = %d\n",
+				       svname, updates[i].mnu_net, rc2);
+				mgs_free_nid_update(updates[i].mnu_old_tnl);
+				updates[i].mnu_old_tnl = NULL;
+				continue;
+			}
+		} else {
+			tnl = xa_erase(&tgt->mnt_xa_nids, updates[i].mnu_net);
+		}
+
+		mgs_free_nid_update(tnl);
+		updates[i].mnu_old_tnl = NULL;
+	}
+
+	return rc;
+}
+
+static void mgs_finalize_nid_updates(struct mgs_nidtbl_target *tgt,
+					     struct mgs_nid_update *updates,
+					     unsigned int nr_updates)
+{
+	struct tnt_nidlist *old_tnl;
+	unsigned long net;
+	unsigned int i;
+
+	for (i = 0; i < nr_updates; i++)
+		mgs_free_nid_update(updates[i].mnu_old_tnl);
+
+	xa_for_each(&tgt->mnt_xa_nids, net, old_tnl) {
+		if (mgs_nid_updates_contain_net(updates, nr_updates, net))
+			continue;
+
+		xa_erase(&tgt->mnt_xa_nids, net);
+		mgs_free_nid_update(old_tnl);
+	}
+}
+
+static int mgs_replace_nidlists(struct mgs_nidtbl_target *tgt,
+				struct mgs_target_info *mti,
+				u64 version)
+{
+	struct mgs_nid_update *updates;
+	unsigned int nr_updates;
+	unsigned int update_cap = mti->mti_nid_count;
+	int rc;
+
+	rc = mgs_stage_nid_updates(tgt, mti, version, &updates, &nr_updates);
+	if (rc)
+		return rc;
+
+	rc = mgs_commit_nid_updates(tgt, updates, nr_updates, mti->mti_svname);
+	if (!rc)
+		mgs_finalize_nid_updates(tgt, updates, nr_updates);
+
+	mgs_free_nid_updates(updates, nr_updates, update_cap);
+	return rc;
+}
+
+static unsigned int mti_nidnet(struct mgs_target_info *mti, unsigned int i)
 {
 	struct lnet_nid nid;
 	int rc;
@@ -517,7 +813,8 @@ static int mgs_build_nidlists(struct mgs_nidtbl_target *tgt,
 			      struct mgs_target_info *mti)
 {
 	unsigned long net;
-	int i, rc = 0;
+	unsigned int i;
+	int rc = 0;
 
 	/* Delete NET */
 	if (mti->mti_nidlist[0][0] == NETDEL_TOKEN) {
@@ -543,7 +840,7 @@ static int mgs_build_nidlists(struct mgs_nidtbl_target *tgt,
 	 */
 	i = 0;
 	while (i < mti->mti_nid_count) {
-		int cnt = 1;
+		unsigned int cnt = 1;
 
 		net = mti_nidnet(mti, i);
 		while (i + cnt < mti->mti_nid_count &&
@@ -558,15 +855,23 @@ static int mgs_build_nidlists(struct mgs_nidtbl_target *tgt,
 }
 
 static int mgs_nidtbl_write(const struct lu_env *env, struct fs_db *fsdb,
-			    struct mgs_target_info *mti)
+			    struct mgs_target_info *mti,
+			    bool incremental_update)
 {
 	struct mgs_nidtbl *tbl;
 	struct mgs_nidtbl_target *tgt;
 	bool found = false;
+	u64 new_version;
 	int type = mti->mti_flags & LDD_F_SV_TYPE_MASK;
 	int rc = 0;
 
 	ENTRY;
+	if (!incremental_update && mti->mti_nid_count == 0) {
+		CERROR("%s: full NID registration has no NIDs\n",
+		       mti->mti_svname);
+		RETURN(-EINVAL);
+	}
+
 	type &= ~LDD_F_SV_TYPE_MGS;
 	LASSERT(type != 0);
 
@@ -595,11 +900,31 @@ static int mgs_nidtbl_write(const struct lu_env *env, struct fs_db *fsdb,
 		++tbl->mn_nr_targets;
 	}
 
-	tgt->mnt_instance = mti->mti_instance;
-	tgt->mnt_version = ++tbl->mn_version;
-
-	list_move_tail(&tgt->mnt_list, &tbl->mn_targets);
-	rc = mgs_build_nidlists(tgt, mti);
+	if (incremental_update) {
+		tgt->mnt_instance = mti->mti_instance;
+		list_move_tail(&tgt->mnt_list, &tbl->mn_targets);
+		tgt->mnt_version = ++tbl->mn_version;
+		rc = mgs_build_nidlists(tgt, mti);
+	} else {
+		new_version = tbl->mn_version + 1;
+		rc = mgs_replace_nidlists(tgt, mti, new_version);
+		if (!rc) {
+			/* Only reorder on success so a failed replacement
+			 * keeps the list sorted by version.
+			 */
+			tgt->mnt_instance = mti->mti_instance;
+			list_move_tail(&tgt->mnt_list, &tbl->mn_targets);
+			tbl->mn_version = new_version;
+			tgt->mnt_version = new_version;
+		} else if (!found) {
+			/* Nothing was committed for a new target and it was
+			 * never linked, so drop it.
+			 */
+			--tbl->mn_nr_targets;
+			xa_destroy(&tgt->mnt_xa_nids);
+			OBD_FREE_PTR(tgt);
+		}
+	}
 	if (rc)
 		GOTO(out, rc);
 
@@ -772,7 +1097,7 @@ static inline void ir_state_graduate(struct fs_db *fsdb)
 }
 
 int mgs_ir_update(const struct lu_env *env, struct mgs_device *mgs,
-		  struct mgs_target_info *mti)
+		  struct mgs_target_info *mti, bool incremental_update)
 {
 	struct fs_db *fsdb;
 	bool notify = true;
@@ -785,7 +1110,7 @@ int mgs_ir_update(const struct lu_env *env, struct mgs_device *mgs,
 	if (rc)
 		return rc;
 
-	rc = mgs_nidtbl_write(env, fsdb, mti);
+	rc = mgs_nidtbl_write(env, fsdb, mti, incremental_update);
 	if (rc)
 		GOTO(out, rc);
 
