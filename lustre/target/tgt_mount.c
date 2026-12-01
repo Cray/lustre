@@ -1298,10 +1298,13 @@ static struct mgs_target_info *server_lsi2mti(struct lustre_sb_info *lsi,
 	 * old and aware about large NIDs
 	 */
 	large_nid |= nfd.nfd_has_ipv6;
-	if (large_nid)
+	if (large_nid) {
 		len += NIDLIST_SIZE(nid_count);
-	else if (nid_count > MTI_NIDS_MAX)
+	} else if (nid_count > MTI_NIDS_MAX) {
+		CERROR("%s: %d NIDs exceed the %d the MGS can be told about, NIDs beyond the limit will be dropped and their networks can be removed from the MGS NID table\n",
+		       lsi->lsi_svname, nid_count, MTI_NIDS_MAX);
 		nid_count = MTI_NIDS_MAX;
+	}
 
 	OBD_ALLOC(mti, len);
 	if (!mti)

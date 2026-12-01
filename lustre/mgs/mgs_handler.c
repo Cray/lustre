@@ -339,6 +339,7 @@ static int mgs_target_reg(struct tgt_session_info *tsi)
 	size_t mti_buflen, mti_alloc = 0;
 	int opc;
 	int rc = 0;
+	bool incremental_update = false;
 	bool nidlist;
 
 	ENTRY;
@@ -381,6 +382,8 @@ static int mgs_target_reg(struct tgt_session_info *tsi)
 					 &RMF_MGS_TARGET_NIDLIST,
 					 RCL_CLIENT) <= sizeof(*mtn))
 			nidlist = !!(mtn->mtn_flags & NIDLIST_IN_BULK);
+
+		incremental_update = !!(mtn->mtn_flags & NIDLIST_APPEND);
 	}
 
 	/* Compatibility code for older targets, process mti as is */
@@ -395,8 +398,8 @@ static int mgs_target_reg(struct tgt_session_info *tsi)
 			limit = MTI_NIDS_MAX;
 
 		if (mti->mti_nid_count > limit) {
-			CWARN("%s: bad NID count in mti: %d, req limit: %d\n",
-			      mti->mti_svname, mti->mti_nid_count, limit);
+			CERROR("%s: bad NID count in mti: %d, req limit: %d, NIDs beyond the limit are dropped and their networks can be removed from the NID table\n",
+			       mti->mti_svname, mti->mti_nid_count, limit);
 			mti->mti_nid_count = limit;
 		}
 		goto process;
@@ -451,7 +454,8 @@ process:
 	if (opc == LDD_F_OPC_READY) {
 		CDEBUG(D_MGS, "fs: %s index: %d is ready to reconnect.\n",
 			mti->mti_fsname, mti->mti_stripe_index);
-		rc = mgs_ir_update(tsi->tsi_env, mgs, mti);
+		rc = mgs_ir_update(tsi->tsi_env, mgs, mti,
+				   incremental_update);
 		if (rc) {
 			LASSERT(!(mti->mti_flags & LDD_F_IR_CAPABLE));
 			CERROR("%s: Update IR return failure: rc = %d\n",
