@@ -1788,8 +1788,11 @@ int pcc_inode_setattr(struct inode *inode, struct iattr *attr,
 	RETURN(rc);
 }
 
+/* Attributes of a file cached in PCC: the inode is refreshed from the PCC
+ * copy and @attr, if given, gets the same values under the size lock.
+ */
 int pcc_inode_getattr(struct inode *inode, u32 request_mask,
-		      unsigned int flags, bool *cached)
+		      unsigned int flags, struct cl_attr *attr, bool *cached)
 {
 	struct ll_inode_info *lli = ll_i2info(inode);
 	const struct cred *old_cred;
@@ -1844,6 +1847,14 @@ int pcc_inode_getattr(struct inode *inode, u32 request_mask,
 	inode_set_atime(inode, atime, 0);
 	inode_set_mtime(inode, mtime, 0);
 	inode_set_ctime(inode, ctime, 0);
+
+	if (attr != NULL) {
+		attr->cat_size = stat.size;
+		attr->cat_blocks = stat.blocks;
+		attr->cat_atime = atime;
+		attr->cat_mtime = mtime;
+		attr->cat_ctime = ctime;
+	}
 
 	ll_inode_size_unlock(inode);
 out:

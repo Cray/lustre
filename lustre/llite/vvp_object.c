@@ -90,11 +90,7 @@ static int vvp_attr_get(const struct lu_env *env, struct cl_object *obj,
 	 * attributes are newer.
 	 */
 
-	attr->cat_size = i_size_read(inode);
-	attr->cat_mtime = inode_get_mtime_sec(inode);
-	attr->cat_atime = inode_get_atime_sec(inode);
-	attr->cat_ctime = inode_get_ctime_sec(inode);
-	attr->cat_blocks = inode->i_blocks;
+	ll_attr_from_inode_nolock(inode, attr);
 	attr->cat_uid = from_kuid(&init_user_ns, inode->i_uid);
 	attr->cat_gid = from_kgid(&init_user_ns, inode->i_gid);
 	attr->cat_projid = ll_i2info(inode)->lli_projid;

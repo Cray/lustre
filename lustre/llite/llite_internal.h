@@ -262,6 +262,9 @@ struct ll_inode_info {
 			__u64			 lli_attr_valid;
 			__u64			 lli_lazysize;
 			__u64			 lli_lazyblocks;
+			/* strict size from the MDS, valid with FLSIZE */
+			__u64			 lli_som_size;
+			__u64			 lli_som_blocks;
 		};
 	};
 
@@ -1278,7 +1281,10 @@ int ll_dir_getstripe_default(struct inode *inode, void **lmmp,
 int ll_dir_getstripe(struct inode *inode, void **plmm, int *plmm_size,
 		     struct ptlrpc_request **request, u64 valid);
 int ll_fsync(struct file *file, loff_t start, loff_t end, int data);
-int ll_merge_attr(const struct lu_env *env, struct inode *inode);
+int ll_merge_attr(const struct lu_env *env, struct inode *inode,
+		  struct cl_attr *attr);
+void ll_attr_from_inode(struct inode *inode, struct cl_attr *attr);
+void ll_attr_from_inode_nolock(struct inode *inode, struct cl_attr *attr);
 int ll_fid2path(struct inode *inode, void __user *arg);
 int ll_data_version(struct inode *inode, __u64 *data_version, int flags);
 int ll_hsm_release(struct inode *inode);
@@ -1644,20 +1650,18 @@ void ll_deauthorize_statahead(struct inode *dir, void *key);
 /* glimpse.c */
 blkcnt_t dirty_cnt(struct inode *inode);
 
-int cl_glimpse_size0(struct inode *inode, int agl);
+int cl_glimpse_size0(struct inode *inode, int agl, struct cl_attr *attr);
 int cl_glimpse_lock(const struct lu_env *env, struct cl_io *io,
-		    struct inode *inode, struct cl_object *clob, int agl);
+		    struct inode *inode, struct cl_object *clob, int agl,
+		    struct cl_attr *attr);
 
-static inline int cl_glimpse_size(struct inode *inode)
-{
-	return cl_glimpse_size0(inode, 0);
-}
+
 
 /* AGL is 'asychronous glimpse lock', which is a speculative lock taken as
  * part of statahead */
 static inline int cl_agl(struct inode *inode)
 {
-	return cl_glimpse_size0(inode, 1);
+	return cl_glimpse_size0(inode, 1, NULL);
 }
 
 int ll_file_lock_ahead(struct file *file, struct llapi_lu_ladvise *ladvise);
@@ -1665,16 +1669,25 @@ int ll_file_lock_ahead(struct file *file, struct llapi_lu_ladvise *ladvise);
 int cl_io_get(struct inode *inode, struct lu_env **envout,
 	      struct cl_io **ioout, __u16 *refcheck);
 
-static inline int ll_glimpse_size(struct inode *inode)
+/* Return 1 when @attr is filled, 0 when there is nothing to glimpse,
+ * or a negative errno.
+ */
+static inline int ll_glimpse_size0(struct inode *inode, struct cl_attr *attr)
 {
 	struct ll_inode_info *lli = ll_i2info(inode);
 	int rc;
 
 	down_read(&lli->lli_glimpse_sem);
-	rc = cl_glimpse_size(inode);
+	rc = cl_glimpse_size0(inode, 0, attr);
 	lli->lli_glimpse_time = ktime_get();
 	up_read(&lli->lli_glimpse_sem);
 	return rc;
+}
+
+/* The caller only wants the inode refreshed, not the attributes. */
+static inline int ll_glimpse_size(struct inode *inode)
+{
+	return ll_glimpse_size0(inode, NULL);
 }
 
 /* dentry may statahead when statahead is enabled and current process has opened

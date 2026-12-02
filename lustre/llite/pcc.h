@@ -38,6 +38,8 @@
 #include <linux/mm.h>
 #include <uapi/linux/lustre/lustre_user.h>
 
+struct cl_attr;
+
 extern struct kmem_cache *pcc_inode_slab;
 
 #define LPROCFS_WR_PCC_MAX_CMD 4096
@@ -238,7 +240,7 @@ ssize_t pcc_file_read_iter(struct kiocb *iocb, struct iov_iter *iter,
 ssize_t pcc_file_write_iter(struct kiocb *iocb, struct iov_iter *iter,
 			    bool *cached);
 int pcc_inode_getattr(struct inode *inode, u32 request_mask,
-		      unsigned int flags, bool *cached);
+		      unsigned int flags, struct cl_attr *attr, bool *cached);
 int pcc_inode_setattr(struct inode *inode, struct iattr *attr, bool *cached);
 ssize_t pcc_file_splice_read(struct file *in_file, loff_t *ppos,
 			     struct pipe_inode_info *pipe, size_t count,

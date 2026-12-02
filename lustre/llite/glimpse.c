@@ -77,7 +77,8 @@ blkcnt_t dirty_cnt(struct inode *inode)
 }
 
 int cl_glimpse_lock(const struct lu_env *env, struct cl_io *io,
-		    struct inode *inode, struct cl_object *clob, int agl)
+		    struct inode *inode, struct cl_object *clob, int agl,
+		    struct cl_attr *attr)
 {
 	const struct lu_fid *fid = lu_object_fid(&clob->co_lu);
 	struct cl_lock *lock = vvp_env_lock(env);
@@ -117,16 +118,18 @@ int cl_glimpse_lock(const struct lu_env *env, struct cl_io *io,
 		RETURN(result);
 
 	if (!agl) {
-		ll_merge_attr(env, inode);
-		if (i_size_read(inode) > 0 && inode->i_blocks == 0) {
-			/*
-			 * LU-417: Add dirty pages block count
-			 * lest i_blocks reports 0, some "cp" or
-			 * "tar" may think it's a completely
-			 * sparse file and skip it.
-			 */
-			inode->i_blocks = dirty_cnt(inode);
+		if (!attr)
+			attr = vvp_env_thread_attr(env);
+		ll_merge_attr(env, inode, attr);
+		/* LU-417: count dirty pages lest cp/tar take it as sparse */
+		if (attr->cat_size > 0 && attr->cat_blocks == 0) {
+			attr->cat_blocks = dirty_cnt(inode);
+			ll_inode_size_lock(inode);
+			if (inode->i_blocks == 0)
+				inode->i_blocks = attr->cat_blocks;
+			ll_inode_size_unlock(inode);
 		}
+		result = 1;
 	}
 
 	cl_lock_release(env, lock);
@@ -173,7 +176,7 @@ int cl_io_get(struct inode *inode, struct lu_env **envout,
 	return result;
 }
 
-int cl_glimpse_size0(struct inode *inode, int agl)
+int cl_glimpse_size0(struct inode *inode, int agl, struct cl_attr *attr)
 {
 	/*
 	 * We don't need ast_flags argument to cl_glimpse_size(), because
@@ -209,7 +212,7 @@ int cl_glimpse_size0(struct inode *inode, int agl)
 			result = io->ci_result;
 		} else if (result == 0) {
 			result = cl_glimpse_lock(env, io, inode, io->ci_obj,
-						 agl);
+						 agl, attr);
 			/**
 			 * need to limit retries for FLR mirrors if fast read
 			 * is short because of concurrent truncate.
@@ -224,5 +227,5 @@ int cl_glimpse_size0(struct inode *inode, int agl)
 	} while (unlikely(io->ci_need_restart));
 
 	cl_env_put(env, &refcheck);
-	RETURN(result);
+	RETURN(result > 0 && attr ? 1 : min(result, 0));
 }
