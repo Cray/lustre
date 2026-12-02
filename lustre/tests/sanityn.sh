@@ -680,6 +680,69 @@ test_16i() {
 }
 run_test 16i "read after truncate file"
 
+test_16_test() {
+	local tf=$DIR/$tdir/$tfile
+	local tf2=$DIR2/$tdir/$tfile
+	local ssize=$((1024 * 1024))
+	local sz=$((3 * ssize))
+	local size
+
+	# mount 2 has neither a lock nor a cached page here, so it learns
+	# the size by a glimpse, which sets no KMS
+	size=$(stat -c %s $tf2)
+	(( size == sz )) || error "wrong size on mount 2: $size != $sz"
+
+	# the read brings in the KMS of the component it locks, i.e. the
+	# end of the first component. Unlike the PFL case of test_16l no
+	# race is needed: on a mirrored file the glimpse of the next stat
+	# does not refresh what the read left behind, so the shrunk size
+	# is what stat reports until the locks are dropped.
+	dd if=$tf2 of=/dev/null bs=4k count=1 || error "dd read failed"
+
+	size=$(stat -c %s $tf2)
+	(( size == sz )) || error "read shrank the size: $size != $sz"
+
+	# the same value bounds the read loop, so a file reported short is
+	# also read short
+	size=$(dd if=$tf2 bs=1M 2>/dev/null | wc -c)
+	(( size == sz )) || error "read stopped at $size, EOF is $sz"
+}
+
+test_16n() {
+	local tf=$DIR/$tdir/$tfile
+	local tf2=$DIR2/$tdir/$tfile
+	local ssize=$((1024 * 1024))
+	local sz=$((3 * ssize))
+	local size
+
+	(( $OSTCOUNT >= 2 )) || skip "needs >= 2 OSTs"
+
+	test_mkdir $DIR/$tdir
+
+	$LFS setstripe -E $ssize -c 1 -E $((2 * ssize)) -c 1 -E -1 -c 1 \
+		$tf || error "setstripe failed"
+
+	dd if=/dev/zero of=$tf bs=1M count=3 || error "dd write failed"
+
+	test_16_test
+
+	rm -f $tf
+	# two mirrors, three components each: [0, 1M) [1M, 2M) [2M, EOF).
+	# The size lives in the last component, a read of the head takes a
+	# lock on the first one only.
+	$LFS mirror create -N2 -E $ssize -c 1 -E $((2 * ssize)) -c 1 \
+		-E -1 -c 1 $tf || error "mirror create failed"
+
+	dd if=/dev/zero of=$tf bs=1M count=3 || error "dd write failed"
+
+	# a write leaves every other mirror stale, and a stale mirror is
+	# left out of the merged size
+	$LFS mirror resync $tf || error "resync failed"
+
+	test_16_test
+}
+run_test 16n "read must not shrink the size of a mirrored file"
+
 test_17() { # bug 3513, 3667
 	remote_ost_nodsh && skip "remote OST with nodsh" && return
 
