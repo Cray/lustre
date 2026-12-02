@@ -89,6 +89,12 @@ struct vvp_io {
 			int vui_from;
 			int vui_to;
 		} readwrite; /* normal io */
+		struct {
+			/* file size the objects reported to
+			 * vvp_io_lseek_start(); i_size holds a kms
+			 */
+			loff_t ls_size;
+		} lseek;
 	} u;
 
 	/**
