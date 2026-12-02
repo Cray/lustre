@@ -28685,13 +28685,19 @@ test_271ba() {
 	stack_trap "$LCTL set_param -n llite.*.hybrid_io=$hybrid" EXIT
 	dd if=/dev/zero of=$dom bs=2048K count=1 || return 1
 	cancel_lru_locks mdc
+	# The first stat may glimpse the size once the MDT lock is gone.
 	$CHECKSTAT -t file -s 2097152 $dom || error "stat"
+	local gls_m_old=$(lctl get_param -n mdc.*.stats | grep -c ldlm_glimpse)
+	local gls_o_old=$(lctl get_param -n osc.*.stats | grep -c ldlm_glimpse)
+
 	# second stat to check size is cached on client
 	$CHECKSTAT -t file -s 2097152 $dom || error "stat"
 	local gls=$(lctl get_param -n mdc.*.stats | grep -c ldlm_glimpse)
-	[ $gls == 0 ] || error "Unexpected $gls glimpse RPCs"
+	[ $gls == $gls_m_old ] ||
+		error "Unexpected $gls/$gls_m_old glimpse RPCs"
 	local gls=$(lctl get_param -n osc.*.stats | grep -c ldlm_glimpse)
-	[ $gls == 0 ] || error "Unexpected $gls OSC glimpse RPCs"
+	[ $gls == $gls_o_old ] ||
+		error "Unexpected $gls/$gls_o_old OSC glimpse RPCs"
 	rm -f $dom
 }
 run_test 271ba "DoM: no glimpse RPC for stat (combined file)"
