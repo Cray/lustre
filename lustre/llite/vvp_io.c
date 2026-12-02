@@ -142,13 +142,15 @@ static int vvp_prep_size(const struct lu_env *env, struct cl_object *obj,
 			 * of the buffer (C)
 			 */
 			vvp_object_size_unlock(obj);
-			result = cl_glimpse_lock(env, io, inode, obj, 0);
-			if (result == 0 && exceed != NULL) {
+			result = cl_glimpse_lock(env, io, inode, obj, 0, attr);
+			if (result < 0)
+				return result;
+			if (exceed != NULL) {
 				/* If objective page index exceed end-of-file
 				 * page index, return directly. Do not expect
 				 * kernel will check such case correctly.
 				 */
-				loff_t size = i_size_read(inode);
+				loff_t size = attr->cat_size;
 				unsigned long cur_index = start >>
 					PAGE_SHIFT;
 
@@ -158,7 +160,7 @@ static int vvp_prep_size(const struct lu_env *env, struct cl_object *obj,
 					*exceed = 1;
 			}
 
-			return result;
+			return 0;
 		}
 		/*
 		 * region is within kms and, hence, within real file
@@ -700,6 +702,7 @@ static int vvp_do_vmtruncate(struct inode *inode, size_t size)
 		return result;
 	}
 	i_size_write(inode, size);
+	clear_bit(LLIF_SIZE_FROM_MDT, &ll_i2info(inode)->lli_flags);
 
 	ll_truncate_pagecache(inode, size);
 	ll_inode_size_unlock(inode);
@@ -743,13 +746,15 @@ static int vvp_io_setattr_start(const struct lu_env *env,
 		mutex_lock(&lli->lli_setattr_mutex);
 		inode_dio_wait(inode);
 	} else if (cl_io_is_fallocate(io)) {
+		struct cl_attr attr = { 0 };
 		loff_t size;
 
 		mutex_lock(&lli->lli_setattr_mutex);
 		inode_dio_wait(inode);
 
-		ll_merge_attr(env, inode);
-		size = i_size_read(inode);
+		/* extend to the size the objects report, not the kms */
+		ll_merge_attr(env, inode, &attr);
+		size = attr.cat_size;
 		if (io->u.ci_setattr.sa_falloc_end > size &&
 		    !(mode & FALLOC_FL_KEEP_SIZE)) {
 			size = io->u.ci_setattr.sa_falloc_end;
@@ -782,7 +787,7 @@ static void vvp_io_setattr_end(const struct lu_env *env,
 		mutex_unlock(&lli->lli_setattr_mutex);
 		/* Update size and blocks for LSOM */
 		if (!io->ci_ignore_layout)
-			ll_merge_attr(env, inode);
+			ll_merge_attr(env, inode, vvp_env_new_attr(env));
 	} else if (cl_io_is_fallocate(io)) {
 		int mode = io->u.ci_setattr.sa_falloc_mode;
 
@@ -1302,12 +1307,17 @@ static int vvp_io_write_start(const struct lu_env *env,
 		RETURN(0);
 
 	if (cl_io_is_append(io)) {
+		struct cl_attr attr = { 0 };
+
 		/*
 		 * PARALLEL IO This has to be changed for parallel IO doing
 		 * out-of-order writes.
 		 */
-		ll_merge_attr(env, inode);
-		io->u.ci_wr.wr.crw_pos = i_size_read(inode);
+		/* append where the objects say the file ends, not at the
+		 * kms in i_size
+		 */
+		ll_merge_attr(env, inode, &attr);
+		io->u.ci_wr.wr.crw_pos = attr.cat_size;
 
 		if (io->u.ci_wr.wr_append_lockpos <
 		    io->u.ci_wr.wr.crw_pos + io->u.ci_wr.wr.crw_bytes) {
@@ -1751,16 +1761,22 @@ static int vvp_io_lseek_start(const struct lu_env *env,
 {
 	struct cl_io *io = ios->cis_io;
 	struct inode *inode = vvp_object_inode(io->ci_obj);
+	struct vvp_io *vio = cl2vvp_io(env, ios);
+	struct cl_attr attr = { 0 };
 	__u64 start = io->u.ci_lseek.ls_start;
 
 	inode_lock(inode);
 	inode_dio_wait(inode);
 
-	/* At the moment we have DLM lock so just update inode
-	 * to know the file size.
+	/* inode size if the merge is skipped (EC stripe unavailable) */
+	ll_attr_from_inode(inode, &attr);
+
+	/* At the moment we have DLM lock so just update inode to know the
+	 * file size - the one the objects report, not the kms in i_size.
 	 */
-	ll_merge_attr(env, inode);
-	if (start >= i_size_read(inode)) {
+	ll_merge_attr(env, inode, &attr);
+	vio->u.lseek.ls_size = attr.cat_size;
+	if (start >= attr.cat_size) {
 		io->u.ci_lseek.ls_result = -ENXIO;
 		return -ENXIO;
 	}
@@ -1772,8 +1788,9 @@ static void vvp_io_lseek_end(const struct lu_env *env,
 {
 	struct cl_io *io = ios->cis_io;
 	struct inode *inode = vvp_object_inode(io->ci_obj);
+	struct vvp_io *vio = cl2vvp_io(env, ios);
 
-	if (io->u.ci_lseek.ls_result > i_size_read(inode))
+	if (io->u.ci_lseek.ls_result > vio->u.lseek.ls_size)
 		io->u.ci_lseek.ls_result = -ENXIO;
 
 	inode_unlock(inode);

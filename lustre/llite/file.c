@@ -1683,17 +1683,41 @@ out:
 	return rc;
 }
 
-static int ll_merge_attr_nolock(const struct lu_env *env, struct inode *inode)
+/* Copy the attributes from the inode without taking ll_inode_size_lock().
+ * Callers needing a consistent size and times must hold that lock (LUS-12265).
+ */
+void ll_attr_from_inode_nolock(struct inode *inode, struct cl_attr *attr)
+{
+	attr->cat_size = i_size_read(inode);
+	attr->cat_blocks = inode->i_blocks;
+	attr->cat_atime = inode_get_atime_sec(inode);
+	attr->cat_mtime = inode_get_mtime_sec(inode);
+	attr->cat_ctime = inode_get_ctime_sec(inode);
+}
+
+/* Merge the attributes of an inode with the ones its objects report and
+ * leave the result in @attr.  Callers which report or act on the attributes
+ * use that buffer: i_size is shared with the IO path, which publishes a
+ * component boundary there, not the file size.  A caller which only wants
+ * the inode updated passes the scratch buffer.
+ *
+ * The caller holds ll_inode_size_lock().
+ */
+static int ll_merge_attr_nolock(const struct lu_env *env, struct inode *inode,
+				struct cl_attr *attr)
 {
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct cl_object *obj = lli->lli_clob;
-	struct cl_attr *attr = vvp_env_new_attr(env);
 	s64 atime;
 	s64 mtime;
 	s64 ctime;
 	int rc = 0;
 
 	ENTRY;
+
+	/* vvp_attr_get() seeds from the inode, lov merges with max()/sum() */
+	memset(attr, 0, sizeof(*attr));
+
 	/* Merge timestamps the most recently obtained from MDS with
 	 * timestamps obtained from OSTs.
 	 *
@@ -1724,8 +1748,11 @@ static int ll_merge_attr_nolock(const struct lu_env *env, struct inode *inode)
 		rc = cl_object_attr_get(env, obj, attr);
 	cl_object_attr_unlock(obj);
 
-	if (rc != 0)
+	if (rc != 0) {
+		/* nothing from the objects: report the inode */
+		ll_attr_from_inode_nolock(inode, attr);
 		GOTO(out, rc = (rc == -ENODATA ? 0 : rc));
+	}
 
 	CFS_RACE(OBD_FAIL_LLITE_STAT_RACE2);
 	/*
@@ -1756,24 +1783,33 @@ static int ll_merge_attr_nolock(const struct lu_env *env, struct inode *inode)
 		attr->cat_size = round_up(attr->cat_size,
 					  LUSTRE_ENCRYPTION_UNIT_SIZE);
 	}
-	i_size_write(inode, attr->cat_size);
+	/* Do not lower a size that is newer than the OSC attributes. */
+	if (attr->cat_size >= i_size_read(inode) ||
+	    !test_bit(LLIF_SIZE_FROM_MDT, &lli->lli_flags))
+		i_size_write(inode, attr->cat_size);
 	inode->i_blocks = attr->cat_blocks;
 
 	inode_set_mtime(inode, mtime, 0);
 	inode_set_atime(inode, atime, 0);
 	inode_set_ctime(inode, ctime, 0);
 
+	/* report the merged timestamps, not the raw ones from the objects */
+	attr->cat_atime = atime;
+	attr->cat_mtime = mtime;
+	attr->cat_ctime = ctime;
+
 	EXIT;
 out:
 	return rc;
 }
 
-int ll_merge_attr(const struct lu_env *env, struct inode *inode)
+int ll_merge_attr(const struct lu_env *env, struct inode *inode,
+		  struct cl_attr *attr)
 {
 	int rc;
 
 	ll_inode_size_lock(inode);
-	rc = ll_merge_attr_nolock(env, inode);
+	rc = ll_merge_attr_nolock(env, inode, attr);
 	ll_inode_size_unlock(inode);
 
 	return rc;
@@ -1785,11 +1821,27 @@ int ll_merge_attr_try(const struct lu_env *env, struct inode *inode)
 	int rc = 0;
 
 	if (ll_inode_size_trylock(inode)) {
-		rc = ll_merge_attr_nolock(env, inode);
+		rc = ll_merge_attr_nolock(env, inode, vvp_env_new_attr(env));
 		ll_inode_size_unlock(inode);
 	}
 
 	return rc;
+}
+
+/* Attributes of an inode which has no source fresher than itself, taken
+ * under the size lock (LUS-12265).
+ */
+void ll_attr_from_inode(struct inode *inode, struct cl_attr *attr)
+{
+	bool locked = !S_ISDIR(inode->i_mode);
+
+	if (locked)
+		ll_inode_size_lock(inode);
+
+	ll_attr_from_inode_nolock(inode, attr);
+
+	if (locked)
+		ll_inode_size_unlock(inode);
 }
 
 /*
@@ -2105,7 +2157,8 @@ restart:
 	if (io->u.ci_wr.wr_append) {
 		/* If restarted, attrs are already merged */
 		if (retries == RETRY_ATTEMPTS) {
-			rc = ll_merge_attr(env, inode);
+			rc = ll_merge_attr(env, inode,
+					   vvp_env_new_attr(env));
 			if (rc != 0)
 				RETURN(rc);
 		}
@@ -2258,7 +2311,7 @@ out:
 
 	/* update inode size */
 	if (io->ci_type == CIT_WRITE)
-		ll_merge_attr(env, inode);
+		ll_merge_attr(env, inode, vvp_env_new_attr(env));
 
 	if (io->ci_dio_aio) {
 		/* set the number of bytes successfully moved in the aio */
@@ -2641,7 +2694,7 @@ static ssize_t ll_do_tiny_write(struct kiocb *iocb, struct iov_iter *iter)
 
 		env = cl_env_get(&refcheck);
 		if (!IS_ERR(env)) {
-			ll_merge_attr(env, inode);
+			ll_merge_attr(env, inode, vvp_env_new_attr(env));
 			cl_env_put(env, &refcheck);
 		}
 
@@ -3651,7 +3704,7 @@ int ll_hsm_release(struct inode *inode)
 	if (IS_ERR(env))
 		GOTO(out, rc = PTR_ERR(env));
 
-	rc = ll_merge_attr(env, inode);
+	rc = ll_merge_attr(env, inode, vvp_env_new_attr(env));
 	cl_env_put(env, &refcheck);
 
 	/* If error happen, we have the wrong size for a file.
@@ -5217,10 +5270,16 @@ static loff_t ll_file_seek(struct file *file, loff_t offset, int origin)
 	       offset, ll_seek_names[origin]);
 
 	if (origin == SEEK_END) {
-		retval = ll_glimpse_size(inode);
-		if (retval != 0)
+		struct cl_attr attr = { 0 };
+
+		/* the end of the file is where the objects say, not i_size */
+		retval = ll_glimpse_size0(inode, &attr);
+		if (retval < 0)
 			RETURN(retval);
-		eof = i_size_read(inode);
+		if (retval == 0)
+			ll_attr_from_inode(inode, &attr);
+
+		eof = attr.cat_size;
 	}
 
 	if (origin == SEEK_HOLE || origin == SEEK_DATA) {
@@ -6231,15 +6290,22 @@ out:
 	return rc;
 }
 
-static int ll_merge_md_attr(struct inode *inode)
+/* Merge the stripes of a striped directory into the inode and into @attr.
+ *
+ * \retval 1	striped, @attr filled
+ * \retval 0	nothing to merge
+ * \retval <0	error
+ */
+static int ll_merge_md_attr(struct inode *inode, struct cl_attr *attr)
 {
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct lmv_stripe_object *lsm_obj;
-	struct cl_attr attr = { 0 };
 	int rc;
 
 	if (!ll_dir_striped(inode))
 		RETURN(0);
+
+	memset(attr, 0, sizeof(*attr));
 
 	down_read(&lli->lli_lsm_sem);
 	if (!ll_dir_striped_locked(inode)) {
@@ -6252,23 +6318,23 @@ static int ll_merge_md_attr(struct inode *inode)
 	up_read(&lli->lli_lsm_sem);
 
 	rc = md_merge_attr(ll_i2mdexp(inode), lsm_obj,
-			   &attr, ll_md_blocking_ast);
+			   attr, ll_md_blocking_ast);
 	lmv_stripe_object_put(&lsm_obj);
 	if (rc != 0)
 		RETURN(rc);
 
 	spin_lock(&inode->i_lock);
-	set_nlink(inode, attr.cat_nlink);
+	set_nlink(inode, attr->cat_nlink);
 	spin_unlock(&inode->i_lock);
 
-	inode->i_blocks = attr.cat_blocks;
-	i_size_write(inode, attr.cat_size);
+	inode->i_blocks = attr->cat_blocks;
+	i_size_write(inode, attr->cat_size);
 
-	ll_i2info(inode)->lli_atime = attr.cat_atime;
-	ll_i2info(inode)->lli_mtime = attr.cat_mtime;
-	ll_i2info(inode)->lli_ctime = attr.cat_ctime;
+	lli->lli_atime = attr->cat_atime;
+	lli->lli_mtime = attr->cat_mtime;
+	lli->lli_ctime = attr->cat_ctime;
 
-	RETURN(0);
+	RETURN(1);
 }
 
 int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
@@ -6279,7 +6345,10 @@ int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
 	struct ll_inode_info *lli = ll_i2info(inode);
 	struct dentry *parent;
 	struct inode *dir;
+	struct cl_attr attr = { 0 };
+	bool filled = false;
 	bool need_glimpse = true;
+	__u64 valid;
 	ktime_t kstart = ktime_get();
 	int rc;
 
@@ -6310,6 +6379,7 @@ int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
 	}
 	dput(parent);
 
+	/* only what is known locally: no revalidate, glimpse or PCC */
 	if (flags & AT_STATX_DONT_SYNC)
 		GOTO(fill_attr, rc = 0);
 
@@ -6326,12 +6396,15 @@ int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
 		if (!need_glimpse)
 			GOTO(fill_attr, rc);
 
-		rc = pcc_inode_getattr(inode, request_mask, flags, &cached);
+		/* an attached PCC copy is the authority and fills @attr */
+		rc = pcc_inode_getattr(inode, request_mask, flags, &attr,
+				       &cached);
 		if (cached && rc < 0)
 			RETURN(rc);
-
-		if (cached)
+		if (cached) {
+			filled = true;
 			GOTO(fill_attr, rc);
+		}
 
 		/*
 		 * If the returned attr is masked with OBD_MD_FLSIZE &
@@ -6342,14 +6415,22 @@ int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
 		 * Under this circumstance, it does not need to send glimpse
 		 * RPCs to OSTs for file attributes such as the size and blocks.
 		 */
-		if (lli->lli_attr_valid & OBD_MD_FLSIZE &&
-		    lli->lli_attr_valid & OBD_MD_FLBLOCKS &&
-		    lli->lli_attr_valid & OBD_MD_FLMTIME) {
+		valid = READ_ONCE(lli->lli_attr_valid);
+		if (valid & OBD_MD_FLSIZE && valid & OBD_MD_FLBLOCKS &&
+		    valid & OBD_MD_FLMTIME) {
 			inode_set_mtime(inode, lli->lli_mtime, 0);
-			if (lli->lli_attr_valid & OBD_MD_FLATIME)
+			if (valid & OBD_MD_FLATIME)
 				inode_set_atime(inode, lli->lli_atime, 0);
-			if (lli->lli_attr_valid & OBD_MD_FLCTIME)
+			if (valid & OBD_MD_FLCTIME)
 				inode_set_ctime(inode, lli->lli_ctime, 0);
+			/* pairs with smp_wmb() in ll_update_inode() */
+			smp_rmb();
+			ll_inode_size_lock(inode);
+			ll_attr_from_inode_nolock(inode, &attr);
+			attr.cat_size = lli->lli_som_size;
+			attr.cat_blocks = lli->lli_som_blocks;
+			ll_inode_size_unlock(inode);
+			filled = true;
 			GOTO(fill_attr, rc);
 		}
 
@@ -6361,26 +6442,44 @@ int ll_getattr_dentry(struct dentry *de, struct kstat *stat, u32 request_mask,
 		 * block up to the end of restore (getattr will block)
 		 */
 		if (!test_bit(LLIF_FILE_RESTORING, &lli->lli_flags)) {
-			rc = ll_glimpse_size(inode);
+			/* the glimpse hands back the merged attributes; a
+			 * concurrent reader may have left a component
+			 * boundary in i_size
+			 */
+			rc = ll_glimpse_size0(inode, &attr);
 			if (rc < 0)
 				RETURN(rc);
+
+			/* no objects: seeded from the inode at fill_attr */
+			filled = rc > 0;
+			rc = 0;
 		}
 	} else {
 		/* If object isn't regular file then don't validate size.
 		 * foreign dir is not striped dir
 		 */
 		if (!foreign) {
-			rc = ll_merge_md_attr(inode);
+			rc = ll_merge_md_attr(inode, &attr);
 			if (rc < 0)
 				RETURN(rc);
+
+			/* a striped directory reports its stripes merged */
+			filled = rc > 0;
+			rc = 0;
 		}
 
-		if (lli->lli_attr_valid & OBD_MD_FLATIME)
+		if (lli->lli_attr_valid & OBD_MD_FLATIME) {
 			inode_set_atime(inode, lli->lli_atime, 0);
-		if (lli->lli_attr_valid & OBD_MD_FLMTIME)
+			attr.cat_atime = lli->lli_atime;
+		}
+		if (lli->lli_attr_valid & OBD_MD_FLMTIME) {
 			inode_set_mtime(inode, lli->lli_mtime, 0);
-		if (lli->lli_attr_valid & OBD_MD_FLCTIME)
+			attr.cat_mtime = lli->lli_mtime;
+		}
+		if (lli->lli_attr_valid & OBD_MD_FLCTIME) {
 			inode_set_ctime(inode, lli->lli_ctime, 0);
+			attr.cat_ctime = lli->lli_ctime;
+		}
 	}
 
 fill_attr:
@@ -6407,19 +6506,20 @@ fill_attr:
 	/* pause to let other stat to do intermediate changes to inode */
 	CFS_RACE(OBD_FAIL_LLITE_STAT_RACE2);
 
-	/*
-	 * ll_merge_attr() (in case of regular files) does not update
-	 * inode's timestamps atomically. Protect against intermediate
-	 * values
+	/* Report out of @attr: i_size holds a component boundary and the
+	 * timestamps can be caught half updated (LUS-12265).
 	 */
-	if (!S_ISDIR(inode->i_mode))
-		ll_inode_size_lock(inode);
+	if (!filled)
+		ll_attr_from_inode(inode, &attr);
+
 	stat->uid = inode->i_uid;
 	stat->gid = inode->i_gid;
-	stat->atime = inode_get_atime(inode);
-	stat->mtime = inode_get_mtime(inode);
-	stat->ctime = inode_get_ctime(inode);
-
+	stat->atime.tv_sec = attr.cat_atime;
+	stat->atime.tv_nsec = 0;
+	stat->mtime.tv_sec = attr.cat_mtime;
+	stat->mtime.tv_nsec = 0;
+	stat->ctime.tv_sec = attr.cat_ctime;
+	stat->ctime.tv_nsec = 0;
 	/* stat->blksize is used to tell about preferred IO size */
 	if (sbi->ll_stat_blksize)
 		stat->blksize = sbi->ll_stat_blksize;
@@ -6433,11 +6533,8 @@ fill_attr:
 		stat->blksize = 1 << inode->i_sb->s_blocksize_bits;
 
 	stat->nlink = inode->i_nlink;
-	stat->size = i_size_read(inode);
-	stat->blocks = inode->i_blocks;
-
-	if (!S_ISDIR(inode->i_mode))
-		ll_inode_size_unlock(inode);
+	stat->size = attr.cat_size;
+	stat->blocks = attr.cat_blocks;
 
 #if defined(HAVE_USER_NAMESPACE_ARG) || defined(HAVE_INODEOPS_ENHANCED_GETATTR)
 	if (flags & AT_STATX_DONT_SYNC) {

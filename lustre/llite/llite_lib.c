@@ -3046,6 +3046,15 @@ int ll_update_inode(struct inode *inode, struct lustre_md *md)
 
 	LASSERT(fid_seq(&lli->lli_fid) != 0);
 
+	/* Save strict MDS attributes before publishing FLSIZE to getattr. */
+	if (body->mbo_valid & OBD_MD_FLSIZE) {
+		lli->lli_som_size = body->mbo_size;
+		if (body->mbo_valid & OBD_MD_FLBLOCKS)
+			lli->lli_som_blocks = body->mbo_blocks;
+		/* pairs with smp_rmb() in ll_getattr_dentry() */
+		smp_wmb();
+	}
+
 	/* In case of encrypted file without the key, please do not lose
 	 * clear text size stored into lli_lazysize in ll_merge_attr(),
 	 * we will need it in ll_prepare_close().
@@ -3057,6 +3066,8 @@ int ll_update_inode(struct inode *inode, struct lustre_md *md)
 		lli->lli_attr_valid = body->mbo_valid;
 	if (body->mbo_valid & OBD_MD_FLSIZE) {
 		i_size_write(inode, body->mbo_size);
+		/* The MDT size is newer than the OSC attributes. */
+		set_bit(LLIF_SIZE_FROM_MDT, &lli->lli_flags);
 
 		CDEBUG(D_VFSTRACE, "inode="DFID", updating i_size %llu\n",
 		       PFID(ll_inode2fid(inode)),
