@@ -64,7 +64,7 @@ static struct handle_bucket {
 #define HANDLE_HASH_SIZE	\
 	max_t(unsigned long,	\
 	      1 << 18,		\
-	      roundup_pow_of_two(NUM_CACHEPAGES >> (20 - PAGE_SHIFT)))
+	      roundup_pow_of_two(cfs_totalram_pages() >> (20 - PAGE_SHIFT)))
 #else
 #define HANDLE_HASH_SIZE (1 << 18)
 #endif
