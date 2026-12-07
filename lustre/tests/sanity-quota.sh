@@ -6397,8 +6397,15 @@ test_78a()
 }
 run_test 78a "Check fallocate increase projectid usage"
 
-test_78b()
+# Preallocate an unaligned 30 MiB as $TSTUSR under a project block quota
+# while fail_loc $1 makes osd_fallocate_preallocate() restart, then check
+# the size, the blocks and the project usage the restarts leave behind.
+# With $2 set, first write one block in each MiB, so that ldiskfs maps the
+# range in many steps.
+falloc_restart_check()
 {
+	local fail_loc=$1
+	local split=$2
 	local limit=45 # MB
 	local size=$((30 * 1024 * 1024 + 1))
 	local testfile="$DIR/$tdir/$tfile"
@@ -6406,7 +6413,9 @@ test_78b()
 	local projid=5201
 	local blocks
 	local used
+	local pid
 	local fl
+	local i
 
 	[[ "$ost1_FSTYPE" == "ldiskfs" ]] ||
 		skip "fallocate restart is ldiskfs only"
@@ -6426,12 +6435,25 @@ test_78b()
 
 	wait_quota_synced ost1 OST0000 prj $projid hardlimit $((limit * 1024))
 
-	#define OBD_FAIL_OSD_FALLOCATE_RESTART 0x2304
-	stack_trap "lustre_fail ost 0"
-	lustre_fail ost 0x80002304
+	if [[ -n "$split" ]]; then
+		for ((i = 0; i < size >> 20; i++)); do
+			$RUNAS dd if=/dev/zero of=$testfile bs=4k count=1 \
+				seek=$((i * 256)) oflag=direct conv=notrunc \
+				status=none || error "write at $i MiB failed"
+		done
+	fi
 
-	$RUNAS fallocate -l $size $testfile ||
-		quota_error u $TSTUSR "fallocate with a restart failed"
+	stack_trap "lustre_fail ost 0"
+	lustre_fail ost $fail_loc
+
+	# a restart that makes no progress blocks fallocate forever
+	$RUNAS fallocate -l $size $testfile &
+	pid=$!
+	if ! wait_for_function --quiet "! kill -0 $pid" 120 2; then
+		lustre_fail ost 0
+		error "fallocate still running after 120s, restart loop on OST"
+	fi
+	wait $pid || quota_error u $TSTUSR "fallocate with restarts failed"
 
 	fl=$(do_facet ost1 "$LCTL get_param -n fail_loc")
 	(( (fl & cfs_failed) != 0 )) ||
@@ -6451,7 +6473,21 @@ test_78b()
 	$LFS quota -u $TSTID $DIR
 	$LFS quota -p $projid $DIR
 }
+
+test_78b()
+{
+	#define OBD_FAIL_OSD_FALLOCATE_RESTART 0x2304
+	falloc_restart_check 0x80002304
+}
 run_test 78b "fallocate restart preallocates the whole requested range"
+
+test_78c()
+{
+	# restart after each extent, as if the transaction can never grow
+	#define OBD_FAIL_OSD_FALLOCATE_EXTEND 0x2308
+	falloc_restart_check 0x2308 split
+}
+run_test 78c "fallocate ends when each extent restarts the transaction"
 
 test_79()
 {
