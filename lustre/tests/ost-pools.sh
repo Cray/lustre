@@ -1967,6 +1967,62 @@ test_32() { # LU-15707
 }
 run_test 32 "force to create a file without pool (no inheritance)"
 
+test_34() {
+	local pool=${TESTNAME}-1
+	local empty=${TESTNAME}-2
+	local prefix="lod.$FSNAME-MDT0000-mdtlov.pool"
+	local status total used pct expected name threshold
+
+	pool_add "$pool" || error "create pool $pool failed"
+	stack_trap "destroy_pool $FSNAME.$pool"
+	pool_add_targets "$pool" 0 || error "add OST to $pool failed"
+	pool_add "$empty" || error "create pool $empty failed"
+	stack_trap "destroy_pool $FSNAME.$empty"
+
+	# Use a nonzero threshold so the old output prints a capacity.
+	do_facet mds1 $LCTL set_param "$prefix.$pool.spill_threshold_pct=90" ||
+		error "set spill threshold for $pool failed"
+	# Refresh the OST statfs cache before reading the status snapshot.
+	wait_update_facet mds1 \
+		"$LCTL get_param -n $prefix.$pool.spill_is_active >/dev/null &&
+		 $LCTL get_param -n $prefix.$pool.spill_status |
+		 grep -c '^total: [1-9]'" 1 ||
+		error "no capacity reported for $pool"
+
+	for name in "$pool" "$empty"; do
+		status=$(do_facet mds1 $LCTL get_param -n \
+				  "$prefix.$name.spill_status") ||
+			error "read spill_status for $name failed"
+		read -r total used pct < <(awk '
+			$1 == "total:" { total = $2 }
+			$1 == "usage:" { used = $2 }
+			$1 == "usage%:" { pct = $2 }
+			END { print total, used, pct }
+		' <<<"$status")
+		[[ $total =~ ^[0-9]+$ && $used =~ ^[0-9]+$ &&
+		   $pct =~ ^[0-9]+$ ]] || error "$name: invalid spill_status"
+
+		threshold=90
+		if [[ $name == "$empty" ]]; then
+			(( total == 0 && used == 0 )) ||
+				error "$name: expected zero capacity and usage"
+			threshold=0
+			expected=0
+		else
+			(( total > 0 )) || error "$name: zero capacity"
+			expected=$((used * 100 / total))
+		fi
+		(( pct == expected )) ||
+			error "$name: usage% $pct != $expected ($used/$total)"
+
+		grep -qx "threshold: $threshold" <<<"$status" ||
+			error "$name: missing standalone threshold line"
+		grep -Eq '^expire: -?[0-9]+$' <<<"$status" ||
+			error "$name: missing standalone expire line"
+	done
+}
+run_test 34 "check usage and formatting in OST pool spill status"
+
 cd $ORIG_PWD
 
 complete_test $SECONDS
