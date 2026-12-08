@@ -15,6 +15,7 @@
 
 #include <lprocfs_status.h>
 #include <obd_class.h>
+#include <linux/math64.h>
 #include <linux/seq_file.h>
 #include "lod_internal.h"
 #include <uapi/linux/lustre/lustre_param.h>
@@ -1282,6 +1283,7 @@ static int lod_spill_status_seq_show(struct seq_file *m, void *v)
 {
 	struct lod_pool_desc *pool = m->private;
 	__u64 avail_bytes = 0, total_bytes = 0;
+	__u64 total_kib, used_kib, usage_pct;
 	struct lu_tgt_pool *osts;
 	struct lod_device *lod;
 	struct lu_env env;
@@ -1314,11 +1316,14 @@ static int lod_spill_status_seq_show(struct seq_file *m, void *v)
 		seq_printf(m, "%d: %llu %llu\n", idx,
 			avail_bytes >> 10, total_bytes >> 10);
 	}
+	/* Scale in KiB to avoid overflow when computing the percentage. */
+	total_kib = total_bytes >> 10;
+	used_kib = (total_bytes - avail_bytes) >> 10;
+	usage_pct = total_kib ? div64_u64(used_kib * 100, total_kib) : 0;
+
 	seq_printf(m, "total: %llu\navail: %llu\nusage: %llu\nusage%%: %llu\n"
-		   "active: %s\nthreshold: %dexpire: %d\n",
-		   total_bytes >> 10, avail_bytes >> 10,
-		   (total_bytes - avail_bytes) >> 10,
-		   (total_bytes * pool->pool_spill_threshold_pct / 100) >> 10,
+		   "active: %s\nthreshold: %d\nexpire: %d\n",
+		   total_kib, avail_bytes >> 10, used_kib, usage_pct,
 		   pool->pool_spill_is_active ? "on" : "off",
 		   pool->pool_spill_threshold_pct,
 		   (int)(pool->pool_spill_expire - ktime_get_seconds()));
