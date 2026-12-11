@@ -19600,6 +19600,19 @@ function roc_hit() {
 			END { printf("%0.0f", sum) }')
 }
 
+# OSS nodes of $1 with OSD parameter $2 (only osd-ldiskfs has the
+# read/writethrough cache tunables, osd-zfs has none)
+osd_cache_nodes() {
+	local node
+	local nodes
+
+	for node in ${1//,/ }; do
+		do_node $node "$LCTL list_param osd-*.$FSNAME-OST*.$2" \
+			&> /dev/null && nodes+=",$node"
+	done
+	echo ${nodes#,}
+}
+
 function set_cache() {
 	local osts=$1
 	local type=$2
@@ -19609,7 +19622,9 @@ function set_cache() {
 	if [ "$param" == "off" ]; then
 		on=0;
 	fi
-	set_osd_param $osts '' ${type}_cache_enable $on
+	osts=$(osd_cache_nodes $osts ${type}_cache_enable)
+	[[ -z "$osts" ]] ||
+		set_osd_param $osts '' ${type}_cache_enable $on
 
 	cancel_lru_locks osc
 }
@@ -20280,9 +20295,26 @@ test_155_big_load() {
 }
 
 save_writethrough() {
-	local facets=$(get_facets OST)
+	local param="writethrough_cache_enable"
+	local ostfacets=$(get_facets OST)
+	local facets
+	local facet
+	local svc
 
-	save_lustre_params $facets "osd-*.*.writethrough_cache_enable" > $1
+	# save only OSTs with the parameter, an empty file restores nothing;
+	# without a service name check any OSD of the facet's node
+	for facet in ${ostfacets//,/ }; do
+		svc=$(facet_svc $facet)
+		do_facet $facet \
+			"$LCTL list_param osd-*.${svc:-*}.$param" \
+			&> /dev/null && facets+=",$facet"
+	done
+	if [[ -z "$facets" ]]; then
+		echo "no OST has $param, nothing to save"
+		: > $1
+		return 0
+	fi
+	save_lustre_params ${facets#,} "osd-*.*.$param" > $1
 }
 
 test_155a() {
