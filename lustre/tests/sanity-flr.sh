@@ -2485,6 +2485,29 @@ test_44e() {
 }
 run_test 44e "basic FLR SOM tests + disable SOM"
 
+test_44n() {
+	(( MDS1_VERSION >= $(version_code 2.17.0) )) ||
+		skip "need MDS >= 2.17.0 for in-place mirror delete"
+
+	local tf=$DIR/$tfile
+	local errs
+
+	stack_trap "rm -f $tf"
+
+	$LFS mirror create -N -c 1 -N -c 1 -N -c 1 $tf ||
+		error "mirror create $tf failed"
+	dd if=/dev/zero of=$tf bs=1M count=2 conv=fsync status=none ||
+		error "write $tf failed"
+	$LFS mirror resync $tf || error "resync $tf failed"
+
+	errs=$($LFS mirror split --mirror-id 1 -d $tf 2>&1) ||
+		error "split mirror 1 of $tf failed: $errs"
+	[[ -z "$errs" ]] || error "split mirror 1 of $tf printed: $errs"
+	verify_mirror_count $tf 2
+	$LFS mirror verify $tf || error "verify $tf failed"
+}
+run_test 44n "lfs mirror split -d deletes the mirror in place without error"
+
 test_45() {
 	[ $OSTCOUNT -lt 2 ] && skip "needs >= 2 OSTs"
 
