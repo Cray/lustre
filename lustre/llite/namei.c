@@ -870,7 +870,8 @@ static int ll_lookup_it_finish(struct ptlrpc_request *request,
 
 out:
 	if (rc != 0 && it->it_op & IT_OPEN) {
-		ll_open_cleanup((*de)->d_sb, it);
+		ll_intent_drop_lock(it);
+		ll_open_cleanup((*de)->d_sb, &request->rq_pill);
 	}
 
 	return rc;
