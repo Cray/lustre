@@ -9210,16 +9210,20 @@ test_104a() { # LU-6952
 run_test 104a "Make sure user defined options are reflected in mount"
 
 test_104b() { # LU-12859
-	mount_client $MOUNT3 flock,localflock
+	# 104a leaves the filesystem mounted; set it up if 104a did not run
+	# or failed part way
+	is_mounted $MOUNT || { stopall; setupall; }
 	stack_trap "umount_client $MOUNT3" EXIT
+	mount_client $MOUNT3 flock,localflock || error "mount $MOUNT3 failed"
 	mount | grep "$MOUNT3 .*,flock" && error "flock is still set"
 	mount | grep "$MOUNT3 .*,localflock" || error "localflock is not set"
 	umount_client $MOUNT3
-	mount_client $MOUNT3 localflock,flock
+	mount_client $MOUNT3 localflock,flock || error "mount $MOUNT3 failed"
 	mount | grep "$MOUNT3 .*,localflock" && error "localflock is still set"
 	mount | grep "$MOUNT3 .*,flock" || error "flock is not set"
 	umount_client $MOUNT3
-	mount_client $MOUNT3 localflock,flock,noflock
+	mount_client $MOUNT3 localflock,flock,noflock ||
+		error "mount $MOUNT3 failed"
 	flock_is_enabled $MOUNT3 && error "some flock is still enabled" || true
 }
 run_test 104b "Mount uses last flock argument"
