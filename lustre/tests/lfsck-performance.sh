@@ -125,6 +125,7 @@ lfsck_create() {
 }
 
 lfsck_cleanup() {
+	stopall
 	do_rpc_nodes $(facet_active_host $SINGLEMDS) unload_modules
 	REFORMAT="yes" cleanup_and_setup_lustre
 }
