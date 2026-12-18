@@ -1063,7 +1063,6 @@ static const match_table_t ll_sbi_flags_name = {
 	{LL_SBI_LOCALFLOCK,		"localflock"},
 	{LL_SBI_FLOCK,			"flock"},
 	{LL_SBI_FLOCK,			"noflock"},
-	{LL_SBI_LOCALFLOCK,		"localflock"},
 	{LL_SBI_FOREIGN_SYMLINK,	"foreign_symlink=%s"},
 	{LL_SBI_LAZYSTATFS,		"lazystatfs"},
 	{LL_SBI_LAZYSTATFS,		"nolazystatfs"},
